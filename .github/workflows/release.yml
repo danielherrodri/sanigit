@@ -1,0 +1,122 @@
+name: CI y Release
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }} · Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.8"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.11"
+          - os: windows-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.11"
+          - os: macos-latest
+            python-version: "3.13"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Ejecutar suite de tests
+        run: python -B -m unittest discover -s . -p "test_*.py" -v
+
+      - name: Auto-auditoría del repositorio
+        run: python vigia_auditar.py . --solo-actual
+
+  release:
+    name: Construir y publicar Release
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verificar coincidencia entre tag y VERSION
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import vigia_auditar
+
+          esperado = "v" + vigia_auditar.VERSION
+          actual = os.environ["TAG_NAME"]
+          if actual != esperado:
+              raise SystemExit(
+                  f"El tag ({actual}) no coincide con vigia_auditar.VERSION ({esperado})."
+              )
+          print(f"Versión verificada: {actual}")
+          PY
+
+      - name: Construir wheel y sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+      - name: Probar instalación del wheel en entorno limpio
+        run: |
+          python -m venv /tmp/smoke-venv
+          /tmp/smoke-venv/bin/pip install dist/*.whl
+          /tmp/smoke-venv/bin/vigia-auditar --version
+          /tmp/smoke-venv/bin/vigia-auditar . --solo-actual
+
+      - name: Preparar assets y SHA256SUMS.txt
+        run: |
+          cp vigia_auditar.py dist/vigia_auditar.py
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          dist = Path("dist")
+          archivos = sorted(p for p in dist.iterdir() if p.is_file() and p.name != "SHA256SUMS.txt")
+          lineas = []
+          for archivo in archivos:
+              digest = hashlib.sha256(archivo.read_bytes()).hexdigest()
+              lineas.append(f"{digest}  {archivo.name}")
+          (dist / "SHA256SUMS.txt").write_text("\n".join(lineas) + "\n", encoding="utf-8")
+          print((dist / "SHA256SUMS.txt").read_text(encoding="utf-8"))
+          PY
+
+      - name: Publicar GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/vigia_auditar.py
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt

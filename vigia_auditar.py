@@ -1,0 +1,1965 @@
+#!/usr/bin/env python3
+r"""Vigía · auditoría de un repositorio desde la consola.
+
+Revisa un repositorio de git (una carpeta local o una URL) y busca:
+
+- archivos que no deberían estar versionados (.env, llaves, bases de datos, perfiles de navegador...);
+- secretos dentro del contenido (llaves privadas, tokens de GitHub, OpenAI, Anthropic, Stripe, Slack,
+  AWS, Google, contraseñas en cadenas de conexión y asignaciones del tipo PASSWORD=...);
+- y lo mismo en HEAD y en todo el historial, no solo en los archivos actuales en disco.
+
+Nunca imprime ni guarda el valor de un secreto: solo dice dónde está (archivo, línea, commit) y qué es.
+Lo único que muestra de cada secreto es una huella corta (SHA-256 truncado) para reconocer el mismo
+secreto repetido en varios lugares.
+
+Solo usa Python estándar (3.8 o más) y el comando ``git``. Funciona en Windows, macOS y Linux.
+No envía nada a internet: la única conexión es el ``git clone`` cuando le das una URL.
+
+Ejemplos:
+    python vigia_auditar.py C:\ruta\a\mi-repo
+    python vigia_auditar.py https://github.com/organizacion/repo.git --json informe.json
+    python vigia_auditar.py . --solo-actual --umbral high
+    python vigia_auditar.py carpeta --csv hallazgos.csv
+    python vigia_auditar.py . --excluir "tests/*" --excluir "*/fixtures/*"
+
+Códigos de salida: 0 sin hallazgos desde el umbral, 1 con hallazgos, 2 error de uso, 3 falla de git.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from fnmatch import fnmatchcase
+from pathlib import Path
+from typing import BinaryIO, Dict, Iterator, List, Optional, Set, TextIO, Tuple, Union
+
+VERSION = "1.0.0"
+SALIDA_LIMPIA, SALIDA_HALLAZGOS, SALIDA_USO, SALIDA_FALLA = 0, 1, 2, 3
+GRAVEDADES = ("low", "medium", "high", "critical")
+ORDEN = {nombre: posicion for posicion, nombre in enumerate(GRAVEDADES)}
+NOMBRE_GRAVEDAD = {"critical": "CRÍTICA", "high": "ALTA", "medium": "MEDIA", "low": "BAJA"}
+MAX_MB_POR_DEFECTO = 5
+CARPETAS_OMITIDAS = {".git", "node_modules", ".venv", "venv", "dist", "build", ".tox", ".mypy_cache"}
+
+# ---------------------------------------------------------------------------
+# Reglas de contenido (las mismas de Vigía: backend/app/adapters/content_rules.py y git_engine.py)
+# ---------------------------------------------------------------------------
+
+GENERICA = "generic_secret_assignment"
+PALABRAS = rb"(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|CRYPTO_?KEY|PRIVATE_?KEY|ACCESS_?KEY)"
+SUFIJOS_NO_SECRETO = (
+    rb"(?:ERROR|MSG|MESSAGE|LABEL|TITLE|HINT|HELP|PLACEHOLDER|PROMPT|REGEX|PATTERN|POLICY|"
+    rb"DESC|DESCRIPTION|HEADER|URL|URI|PATH|FILE|DIR|TIMEOUT|TTL|LEN|LENGTH|COUNT|ENABLED|DISABLED|MODE)"
+)
+ENTROPIA_MINIMA = 3.0
+MARCADOR = re.compile(
+    rb"(?i)^(?:x+|\*+|\.+|-+|change[-_]?me.*|your[-_ ].*|example.*|placeholder.*|sample.*|dummy.*|redacted.*|"
+    rb"todo|none|null|true|false|undefined)$"
+)
+MARCADOR_AQUI = re.compile(rb"(?i)(?:^|[^A-Za-z0-9])(?:here|aqui)(?:$|[^A-Za-z0-9])")
+REFERENCIA = re.compile(
+    rb"\$\{[^}\r\n]+\}|\$\([^)\r\n]+\)|\{\{[^}\r\n]+\}\}|^\$[A-Za-z_]\w*$|^%\w+%$|^\{(?:env|file):[^{}]+\}$|"
+    rb"^\{[^{}]*\}$|^[\w.]+\(.*\)$|^[A-Za-z][A-Za-z0-9+.-]*://[^@]*$|^(?:\./|~/)"
+)
+ACCESO_ATRIBUTO = re.compile(rb"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$")
+ACCESO_PREFIJO_COMUN = re.compile(rb"(?i)^(?:self|this|cls|process|import|os|sys|env|config|settings|app|req|ctx)\.")
+PASSPHRASE_SEPARADORES = re.compile(rb"^[A-Za-z]+(?:[-_.][A-Za-z]+){2,}$")
+SUFIJOS_CONFIG = (".properties", ".yml", ".yaml", ".ini", ".conf", ".cfg", ".env", ".toml", ".json", ".jsonc", ".xml")
+FRONT_PUBLICAS = (
+    rb"(?:ANON_?KEY|PUBLISHABLE_?KEY|PUBLIC_?KEY|PUBLIC_?(?:API_?KEY|TOKEN)|SITE_?KEY|FIREBASE_API_?KEY|"
+    rb"CLIENT_?ID|MEASUREMENT_?ID|POSTHOG|SENTRY_?DSN)"
+)
+FRONT_SUFIJOS_PUBLICOS = (
+    rb"(?:MODEL|URI|ENDPOINT|HOST|REGION|VERSION|ENABLED|DISABLED|FLAG|TIMEOUT|TTL|LENGTH|HEADER|PATH|MODE)"
+)
+FRONT_SECRETA = (
+    rb"(?:VITE|NEXT_PUBLIC|EXPO_PUBLIC|NUXT_PUBLIC|PUBLIC)_"
+    rb"(?![A-Z0-9_]*" + FRONT_PUBLICAS + rb")"
+    rb"(?![A-Z0-9_]*_" + FRONT_SUFIJOS_PUBLICOS + rb"(?![A-Za-z0-9_]))"
+    rb"(?![A-Z0-9_]*(?<!DATABASE)_URL(?![A-Za-z0-9_]))"
+    rb"[A-Z0-9_]*(?:SECRET|PRIVATE|SERVICE_ROLE|OPENAI|ANTHROPIC|PASSWORD|PASSWD|DATABASE_URL|"
+    rb"(?:(?<!ANON_)(?<!PUBLISHABLE_)(?<!SITE_)API_?KEY)|"
+    rb"(?:(?<!ANON_)TOKEN))[A-Z0-9_]*(?![A-Za-z0-9_])"
+)
+USERINFO = rb"""[^\s:@/"'<>]*:(?P<value>[^\s@/"'<>`$}{]+)@"""
+ESQUEMA_BD = (
+    rb"(?:(?:postgres(?:ql)?|mysql|mariadb|mssql|sqlserver|oracle|cockroachdb|clickhouse)(?:\+[a-z0-9_]+)?|"
+    rb"mongodb(?:\+srv)?|rediss?|amqps?)://"
+)
+ARTIFACTORY = rb"""https://(?=[^\s"'<>]+@[^\s"'<>?#]*artifactory)"""
+VALOR_ASIGNACION = rb'(?:"(?P<dq>[^"\s\r\n]{8,})"|\'(?P<sq>[^\'\s\r\n]{8,})\'|(?P<uq>[^\s"\'#()\[\]<>]{8,}))'
+VALOR_QUOTED = rb'(?:"(?P<dq>[^"\s\r\n]{8,})"|\'(?P<sq>[^\'\s\r\n]{8,})\')'
+CLAVE_QUOTED = (
+    rb'(?:'
+    rb'"(?![^"\r\n]*[_.-]' + SUFIJOS_NO_SECRETO + rb'")[\w.-]{0,40}?'
+    + PALABRAS.replace(b"_?", b"[_-]?")
+    + rb'[\w.-]{0,40}"'
+    rb"|"
+    rb"'(?![^'\r\n]*[_.-]" + SUFIJOS_NO_SECRETO + rb"')[\w.-]{0,40}?"
+    + PALABRAS.replace(b"_?", b"[_-]?")
+    + rb"[\w.-]{0,40}'"
+    rb"|"
+    rb"(?<![A-Za-z0-9_\"'])(?![\w.-]*[_.-]" + SUFIJOS_NO_SECRETO + rb"[ \t]*[:=])"
+    rb"[\w.-]{0,40}?" + PALABRAS.replace(b"_?", b"[_-]?") + rb"[\w.-]{0,40}"
+    rb")"
+)
+
+
+@dataclass(frozen=True)
+class ReglaContenido:
+    id: str
+    categoria: str
+    gravedad: str
+    patron: re.Pattern[bytes]
+    binario: bool = False  # También se busca dentro de archivos binarios.
+    entropia: Optional[float] = None  # El grupo «value» debe parecer aleatorio.
+    solo_config: bool = False  # Solo en archivos de configuración.
+
+
+REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
+    ReglaContenido(
+        "private-key-header",
+        "private_key",
+        "critical",
+        re.compile(rb"-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "service-account-key",
+        "service_account_key",
+        "critical",
+        re.compile(rb'"private_key"\s*:\s*"(?P<value>[^"\s][^"]{19,})'),
+        entropia=3.5,
+    ),
+    ReglaContenido(
+        "aws-access-key-id",
+        "aws_access_key",
+        "high",
+        re.compile(rb"(?<![A-Za-z0-9])(?:AKIA|ASIA)(?![0-9A-Z]{9}EXAMPLE(?![A-Za-z0-9]))[0-9A-Z]{16}(?![A-Za-z0-9])"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "aws-secret-access-key",
+        "aws_secret_key",
+        "critical",
+        re.compile(
+            rb"(?i)aws_?secret_?access_?key[\"']?[ \t]*[=:][ \t]*[\"']?"
+            rb"(?P<value>[A-Za-z0-9/+=]{40})(?![A-Za-z0-9/+=])"
+        ),
+        entropia=3.5,
+    ),
+    ReglaContenido(
+        "github-token",
+        "github_token",
+        "critical",
+        re.compile(rb"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "anthropic-key",
+        "anthropic_key",
+        "critical",
+        re.compile(rb"(?<![A-Za-z0-9_-])sk-ant-(?:api|admin|sid)\d{2}-[A-Za-z0-9_-]{40,200}(?![A-Za-z0-9_-])"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "stripe-secret-key",
+        "stripe_key",
+        "critical",
+        re.compile(rb"(?<![A-Za-z0-9_])(?:sk|rk)_live_[0-9A-Za-z]{24,120}(?![A-Za-z0-9_])"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "supabase-access-token",
+        "supabase_key",
+        "critical",
+        re.compile(rb"(?<![A-Za-z0-9_])sbp_[a-f0-9]{40}(?![A-Za-z0-9_])"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "openai-key",
+        "openai_key",
+        "critical",
+        re.compile(
+            rb"(?<![A-Za-z0-9_-])sk-(?!ant-)(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,200}"
+            rb"(?![A-Za-z0-9_-])"
+        ),
+        binario=True,
+    ),
+    ReglaContenido(
+        "google-api-key",
+        "google_api_key",
+        "critical",
+        re.compile(rb"(?<![A-Za-z0-9_-])AIzaSy[A-Za-z0-9_-]{30,}"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "google-oauth-secret",
+        "google_oauth_secret",
+        "critical",
+        re.compile(rb"(?<![A-Za-z0-9_-])GOCSPX-[A-Za-z0-9_-]{20,}"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "jfrog-artifactory",
+        "jfrog_artifactory",
+        "critical",
+        re.compile(rb"(?<![A-Za-z0-9])AKCp[A-Za-z0-9]{20,}"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "telegram-bot-token",
+        "telegram_token",
+        "critical",
+        re.compile(rb"(?<![0-9A-Za-z_-])\d{8,10}:AA[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "huggingface-token",
+        "huggingface_token",
+        "critical",
+        re.compile(rb"(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{34,120}(?![A-Za-z0-9_])"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "sendgrid-key",
+        "sendgrid_key",
+        "critical",
+        re.compile(rb"(?<![A-Za-z0-9_.-])SG\.[A-Za-z0-9_-]{16,64}\.[A-Za-z0-9_-]{32,128}(?![A-Za-z0-9_-])"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "npm-token",
+        "npm_token",
+        "critical",
+        re.compile(rb"(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{36}(?![A-Za-z0-9_])"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "pypi-token",
+        "pypi_token",
+        "critical",
+        re.compile(rb"(?<![A-Za-z0-9_-])pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}(?![A-Za-z0-9_-])"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "groq-key",
+        "groq_key",
+        "critical",
+        re.compile(rb"(?<![A-Za-z0-9_])gsk_[A-Za-z0-9]{48,120}(?![A-Za-z0-9_])"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "polar-token",
+        "polar_token",
+        "critical",
+        re.compile(rb"(?<![A-Za-z0-9_])polar_(?:oat|pat|sk)_[A-Za-z0-9_]{20,120}(?![A-Za-z0-9_])"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "connection-password",
+        "database_credential",
+        "critical",
+        re.compile(rb"(?i)(?:" + ESQUEMA_BD + rb"|" + ARTIFACTORY + rb")" + USERINFO),
+        entropia=0.0,
+    ),
+    ReglaContenido(
+        "frontend-bundle-secret",
+        "frontend_bundle_secret",
+        "critical",
+        re.compile(
+            rb"(?<![A-Za-z0-9_.\x60-])"
+            + FRONT_SECRETA
+            + rb"[\"']?[ \t]*[=:][ \t]*"
+            + rb'(?:"(?P<dq>[^"\r\n]+)"|\'(?P<sq>[^\'\r\n]+)\'|(?P<uq>[^\s#"\';,\r\n]+))'
+        ),
+        entropia=0.0,
+    ),
+    ReglaContenido(
+        "frontend-bundle-secret-ref",
+        "frontend_bundle_secret",
+        "high",
+        re.compile(rb"(?<![A-Za-z0-9_$\x60])(?:import\.meta\.env|process\.env)\." + FRONT_SECRETA),
+    ),
+    ReglaContenido(
+        "slack-token",
+        "slack_token",
+        "critical",
+        re.compile(rb"(?<![A-Za-z0-9])xox[abeoprs]-[A-Za-z0-9-]{10,}"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "slack-webhook",
+        "slack_token",
+        "high",
+        re.compile(rb"https://hooks\.slack\.com/services/T[A-Za-z0-9_]+/B[A-Za-z0-9_]+/[A-Za-z0-9_]{8,}"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "jwt",
+        "jwt",
+        "high",
+        re.compile(rb"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+        binario=True,
+    ),
+    ReglaContenido(
+        "assignment-env",
+        GENERICA,
+        "medium",
+        re.compile(
+            rb"(?m)^[ \t]*(?:export[ \t]+)?(?![A-Z0-9_]*_"
+            + SUFIJOS_NO_SECRETO
+            + rb"[ \t]*=)[A-Z0-9_]{0,60}?"
+            + PALABRAS
+            + rb"[A-Z0-9_]{0,60}[ \t]*=[ \t]*"
+            + VALOR_ASIGNACION
+            + rb"[ \t\r]*(?:#.*)?$"
+        ),
+        entropia=ENTROPIA_MINIMA,
+    ),
+    ReglaContenido(
+        "assignment-config",
+        GENERICA,
+        "medium",
+        re.compile(
+            rb"(?im)^[ \t]*(?:-[ \t]+)?(?![\w.-]*[_.-]"
+            + SUFIJOS_NO_SECRETO
+            + rb"[ \t]*[=:])[\w.-]{0,80}?"
+            + PALABRAS.replace(b"_?", b"[._-]?")
+            + rb"[\w.-]{0,60}[ \t]*[=:][ \t]*"
+            + VALOR_ASIGNACION
+            + rb"[ \t\r]*(?:#.*)?$"
+        ),
+        entropia=ENTROPIA_MINIMA,
+        solo_config=True,
+    ),
+    ReglaContenido(
+        "assignment-quoted",
+        GENERICA,
+        "medium",
+        re.compile(rb"(?i)" + CLAVE_QUOTED + rb"[ \t]*[:=][ \t]*" + VALOR_QUOTED),
+        entropia=ENTROPIA_MINIMA,
+    ),
+)
+
+DESCRIPCION_CATEGORIA = {
+    "private_key": "Llave privada",
+    "service_account_key": "Llave de cuenta de servicio (Google Cloud)",
+    "aws_access_key": "ID de llave de acceso de AWS",
+    "aws_secret_key": "Llave secreta de AWS",
+    "github_token": "Token de GitHub",
+    "anthropic_key": "Llave de Anthropic",
+    "stripe_key": "Llave secreta de Stripe",
+    "supabase_key": "Token de Supabase",
+    "openai_key": "Llave de OpenAI",
+    "google_api_key": "Llave de API de Google",
+    "google_oauth_secret": "Secreto de cliente OAuth de Google",
+    "jfrog_artifactory": "Llave de JFrog Artifactory",
+    "telegram_token": "Token de bot de Telegram",
+    "huggingface_token": "Token de Hugging Face",
+    "sendgrid_key": "Llave de API de SendGrid",
+    "npm_token": "Token de acceso de npm",
+    "pypi_token": "Token de API de PyPI",
+    "groq_key": "Llave de API de Groq",
+    "polar_token": "Token de Polar",
+    "database_credential": "Contraseña dentro de una cadena de conexión",
+    "frontend_bundle_secret": "Secreto expuesto en variables públicas del frontend",
+    "slack_token": "Token o webhook de Slack",
+    "jwt": "Token JWT",
+    GENERICA: "Asignación de contraseña, token o llave",
+    "browser_profile": "Datos de un perfil de navegador",
+    "key_material": "Llave privada o certificado",
+    "credential_file": "Almacén de credenciales",
+    "ai_agent_config": "Configuración o sesión de un agente de IA",
+    "env_file": "Archivo de entorno (.env)",
+    "database": "Base de datos o volcado",
+    "archive": "Archivo comprimido",
+    "noise": "Archivo que no debería versionarse",
+}
+
+
+def entropia(valor: bytes) -> float:
+    """Entropía de Shannon en bits por carácter."""
+    if not valor:
+        return 0.0
+    total = len(valor)
+    return -sum(n / total * math.log2(n / total) for n in (valor.count(b) for b in set(valor)))
+
+
+def _extraer_valor(coincidencia: re.Match[bytes]) -> Optional[bytes]:
+    grupos = coincidencia.groupdict()
+    for nombre in ("value", "dq", "sq", "uq"):
+        valor = grupos.get(nombre)
+        if valor is not None:
+            return valor
+    return None
+
+
+def parece_aleatorio(valor: bytes, minimo: float) -> bool:
+    """Distingue un secreto real de marcadores, rutas o identificadores comunes."""
+    if MARCADOR.match(valor) or REFERENCIA.search(valor):
+        return False
+    valor_entropia = entropia(valor)
+    if MARCADOR_AQUI.search(valor) and valor_entropia < 4.2:
+        return False
+    es_passphrase = (
+        minimo > 0
+        and len(valor) >= 24
+        and valor_entropia >= 3.8
+        and bool(PASSPHRASE_SEPARADORES.match(valor))
+        and not ACCESO_PREFIJO_COMUN.match(valor)
+    )
+    if ACCESO_ATRIBUTO.match(valor) and not es_passphrase:
+        return False
+    if minimo <= 0:
+        return True
+    if valor_entropia < minimo:
+        return False
+    if es_passphrase:
+        return True
+    tiene_letras = bool(re.search(rb"[A-Za-z]", valor))
+    tiene_digitos = bool(re.search(rb"[0-9]", valor))
+    if tiene_letras and tiene_digitos:
+        return True
+    tiene_simbolos = bool(re.search(rb"[!@#$%^&*~+=?()]", valor))
+    if tiene_letras and tiene_simbolos and valor_entropia >= max(minimo, 3.5):
+        return True
+    tiene_mayus_minus = bool(re.search(rb"[a-z]", valor) and re.search(rb"[A-Z]", valor))
+    return tiene_mayus_minus and len(valor) >= 20 and valor_entropia >= 4.0
+
+
+def es_config(ruta: str) -> bool:
+    nombre = ruta.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    return nombre.endswith(SUFIJOS_CONFIG) or nombre.startswith(".env")
+
+
+def es_binario(datos: bytes) -> bool:
+    return b"\0" in datos[:8000]
+
+
+def huella(valor: bytes) -> str:
+    """SHA-256 truncado: permite reconocer el mismo secreto en varios lugares sin mostrarlo."""
+    return hashlib.sha256(valor).hexdigest()[:12]
+
+
+def escanear_contenido(datos: bytes, ruta: str = "") -> List[Dict]:
+    """Busca secretos en un contenido. Devuelve línea, categoría, gravedad, regla y huella; nunca el valor."""
+    binario = es_binario(datos)
+    config = es_config(ruta)
+    encontrados: Dict[Tuple[int, str, str], Dict] = {}
+    for regla in REGLAS_CONTENIDO:
+        if (binario and not regla.binario) or (regla.solo_config and not config):
+            continue
+        for coincidencia in regla.patron.finditer(datos):
+            captura = _extraer_valor(coincidencia)
+            if regla.entropia is not None:
+                if captura is None or not parece_aleatorio(captura, regla.entropia):
+                    continue
+                secreto = captura
+            else:
+                secreto = captura if captura is not None else coincidencia.group()
+            huella_secreto = huella(secreto)
+            clave = (coincidencia.start(), regla.categoria, huella_secreto)
+            previo = encontrados.get(clave)
+            if previo is None or ORDEN[regla.gravedad] > ORDEN[previo["gravedad"]]:
+                encontrados[clave] = {"regla": regla.id, "gravedad": regla.gravedad, "huella": huella_secreto}
+    filas: Dict[Tuple[Optional[int], str, str], Dict] = {}
+    linea, posicion = 1, 0
+    for (inicio, categoria, huella_secreto), datos_regla in sorted(encontrados.items()):
+        linea += datos.count(b"\n", posicion, inicio)
+        posicion = inicio
+        linea_hallazgo = None if binario else linea
+        clave_fila = (linea_hallazgo, categoria, huella_secreto)
+        previo = filas.get(clave_fila)
+        if previo is None or ORDEN[datos_regla["gravedad"]] > ORDEN[previo["gravedad"]]:
+            filas[clave_fila] = {"linea": linea_hallazgo, "categoria": categoria, **datos_regla}
+    # En una misma línea, una categoría concreta describe mejor que la genérica, y service_account_key cubre private_key.
+    lineas_concretas = {lin for (lin, cat, _) in filas if cat != GENERICA}
+    lineas_cuenta_servicio = {lin for (lin, cat, _) in filas if cat == "service_account_key"}
+    resultado: List[Dict] = []
+    for (lin, cat, _), fila in filas.items():
+        if cat == GENERICA and lin in lineas_concretas:
+            continue
+        if cat == "private_key" and lin is not None and lin in lineas_cuenta_servicio:
+            continue
+        resultado.append(fila)
+    return resultado
+
+
+# ---------------------------------------------------------------------------
+# Reglas de ruta (las mismas de Vigía: backend/app/adapters/path_rules.py)
+# ---------------------------------------------------------------------------
+
+SUFIJOS_CODIGO = (
+    ".py",
+    ".pyi",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".vue",
+    ".java",
+    ".kt",
+    ".go",
+    ".rs",
+    ".rb",
+    ".php",
+    ".cs",
+    ".c",
+    ".h",
+    ".cpp",
+    ".swift",
+    ".scala",
+    ".sh",
+    ".ps1",
+    ".md",
+    ".rst",
+    ".html",
+    ".css",
+    ".scss",
+    ".svg",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+)
+SUFIJOS_ANEXOS = ("-journal", "-wal", "-shm")
+CARPETAS_RESPALDO = (
+    "backup",
+    "backups",
+    "respaldo",
+    "respaldos",
+    "dump",
+    "dumps",
+    "export",
+    "exports",
+    "extract",
+    "extracts",
+    "extraccion",
+    "extracciones",
+    "extracción",
+    "volcado",
+    "volcados",
+)
+CARPETAS_NAVEGADOR = (
+    "user data",
+    "chrome",
+    "chromium",
+    "brave",
+    "edge",
+    "vivaldi",
+    "opera",
+    "profile",
+    "profiles",
+    "puppeteer",
+    "playwright",
+    "selenium",
+)
+
+
+@dataclass(frozen=True)
+class ReglaRuta:
+    id: str
+    categoria: str
+    gravedad: str
+    tipo: str  # name, suffix, prefix, contains, dir
+    valores: Tuple[str, ...]
+    mayusculas: bool = False
+    excluir_nombres: Tuple[str, ...] = ()
+    excluir_sufijos: Tuple[str, ...] = ()
+    dentro_de: Tuple[str, ...] = ()
+
+
+REGLAS_RUTA: Tuple[ReglaRuta, ...] = (
+    ReglaRuta(
+        "browser-store",
+        "browser_profile",
+        "critical",
+        "name",
+        ("Login Data", "Login Data For Account"),
+        mayusculas=True,
+    ),
+    ReglaRuta(
+        "browser-store-scoped",
+        "browser_profile",
+        "critical",
+        "name",
+        ("Cookies", "Web Data", "History", "Local State"),
+        mayusculas=True,
+        dentro_de=CARPETAS_NAVEGADOR,
+    ),
+    ReglaRuta(
+        "browser-profile-dir",
+        "browser_profile",
+        "high",
+        "dir",
+        ("chrome_debug_profile", "chrome*profile*", "User Data"),
+    ),
+    ReglaRuta(
+        "browser-default-dir",
+        "browser_profile",
+        "high",
+        "dir",
+        ("Default",),
+        mayusculas=True,
+        dentro_de=CARPETAS_NAVEGADOR,
+    ),
+    ReglaRuta(
+        "key-suffix", "key_material", "critical", "suffix", (".key", ".pem", ".p12", ".pfx", ".jks", ".keystore")
+    ),
+    ReglaRuta("ssh-identity", "key_material", "critical", "name", ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")),
+    ReglaRuta(
+        "credential-name",
+        "credential_file",
+        "high",
+        "contains",
+        ("vault", "master.key", "service-account", "service_account", "credentials"),
+        excluir_sufijos=SUFIJOS_CODIGO,
+    ),
+    ReglaRuta(
+        "ai-mcp-file",
+        "ai_agent_config",
+        "high",
+        "name",
+        (".mcp.json", "claude_desktop_config.json", ".claude.json", "settings.local.json"),
+    ),
+    ReglaRuta(
+        "ai-scoped-mcp-or-auth",
+        "ai_agent_config",
+        "critical",
+        "name",
+        ("mcp.json", "auth.json", ".credentials.json"),
+        dentro_de=(".cursor", ".claude", ".opencode", ".hermes", ".codex", ".continue"),
+    ),
+    ReglaRuta("env-file", "env_file", "critical", "name", (".env",)),
+    ReglaRuta(
+        "env-variant", "env_file", "critical", "prefix", (".env.",), excluir_nombres=(".env.example", ".env.sample")
+    ),
+    ReglaRuta("env-suffix", "env_file", "high", "suffix", (".env",), excluir_nombres=(".env",)),
+    ReglaRuta(
+        "database-file", "database", "high", "suffix", (".sqlite", ".sqlite3", ".db", ".dump", ".bak", ".mdb", ".accdb")
+    ),
+    ReglaRuta("extract-csv", "database", "medium", "suffix", (".csv",), dentro_de=CARPETAS_RESPALDO),
+    ReglaRuta(
+        "archive",
+        "archive",
+        "medium",
+        "suffix",
+        (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".zip", ".7z"),
+    ),
+    ReglaRuta("python-cache-dir", "noise", "low", "dir", ("__pycache__",)),
+    ReglaRuta("python-bytecode", "noise", "low", "suffix", (".pyc",)),
+)
+
+
+def _coincide_carpeta(carpeta: str, parte: str) -> bool:
+    carpeta_cf = carpeta.casefold()
+    parte_cf = parte.casefold()
+    if parte_cf.startswith("."):
+        return carpeta_cf == parte_cf
+    return bool(re.search(r"(?<![A-Za-z0-9])" + re.escape(parte_cf) + r"(?![A-Za-z0-9])", carpeta_cf))
+
+
+def _aplica(regla: ReglaRuta, nombre: str, carpetas: List[str]) -> bool:
+    minusculas = nombre.casefold()
+    if minusculas in regla.excluir_nombres or (regla.excluir_sufijos and minusculas.endswith(regla.excluir_sufijos)):
+        return False
+    if regla.dentro_de and not any(_coincide_carpeta(carpeta, parte) for carpeta in carpetas for parte in regla.dentro_de):
+        return False
+
+    def doblar(texto: str) -> str:
+        return texto if regla.mayusculas else texto.casefold()
+
+    candidato = doblar(nombre)
+    valores = tuple(doblar(valor) for valor in regla.valores)
+    if regla.tipo == "name":
+        for anexo in SUFIJOS_ANEXOS:  # SQLite deja «Cookies-journal» junto a «Cookies».
+            if candidato.endswith(anexo):
+                candidato = candidato[: -len(anexo)]
+        return candidato in valores
+    if regla.tipo == "suffix":
+        return candidato.endswith(valores)
+    if regla.tipo == "prefix":
+        return candidato.startswith(valores)
+    if regla.tipo == "contains":
+        return any(valor in candidato for valor in valores)
+    if regla.tipo == "dir":
+        return any(fnmatchcase(doblar(carpeta), valor) for carpeta in carpetas for valor in valores)
+    raise ValueError("Tipo de regla desconocido: " + regla.tipo)
+
+
+def clasificar_ruta(ruta: str) -> List[Dict]:
+    """Dice si un archivo es sensible por su nombre o carpeta, sin leerlo. Una fila por categoría."""
+    partes = [parte for parte in ruta.replace("\\", "/").split("/") if parte]
+    if not partes:
+        return []
+    nombre, carpetas = partes[-1], partes[:-1]
+    mejor: Dict[str, ReglaRuta] = {}
+    for regla in REGLAS_RUTA:
+        if _aplica(regla, nombre, carpetas):
+            actual = mejor.get(regla.categoria)
+            if actual is None or ORDEN[regla.gravedad] > ORDEN[actual.gravedad]:
+                mejor[regla.categoria] = regla
+    return [
+        {"regla": r.id, "categoria": r.categoria, "gravedad": r.gravedad}
+        for r in sorted(mejor.values(), key=lambda r: (-ORDEN[r.gravedad], r.categoria))
+    ]
+
+
+def _normalizar_exclusiones(patrones: Optional[List[str]]) -> Tuple[str, ...]:
+    """Normaliza patrones de exclusión para que funcionen igual en Windows, macOS y Linux."""
+    if not patrones:
+        return ()
+    normalizados: List[str] = []
+    for patron in patrones:
+        limpio = patron.strip().replace("\\", "/")
+        while limpio.startswith("./"):
+            limpio = limpio[2:]
+        limpio = limpio.lstrip("/")
+        if not limpio:
+            continue
+        if limpio.endswith("/"):
+            limpio += "*"
+        variantes = [limpio]
+        if limpio.startswith("**/"):
+            variantes.append(limpio[3:])
+            variantes.append("*/" + limpio[3:])
+        elif limpio.startswith("*/"):
+            variantes.append(limpio[2:])
+        for variante in variantes:
+            normalizados.append(variante)
+            if not variante.endswith("*"):
+                normalizados.append(variante + "/*")
+    return tuple(dict.fromkeys(normalizados))
+
+
+def _ruta_excluida(ruta: str, patrones: Tuple[str, ...]) -> bool:
+    if not patrones:
+        return False
+    ruta_posix = ruta.replace("\\", "/").lstrip("/")
+    return any(fnmatchcase(ruta_posix, patron) for patron in patrones)
+
+
+# ---------------------------------------------------------------------------
+# Hallazgos e informe
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Hallazgo:
+    gravedad: str
+    categoria: str
+    regla: str
+    archivo: str
+    linea: Optional[int] = None
+    lugar: str = "actual"  # actual: versión de hoy (disco o HEAD) · historial: solo en commits anteriores
+    commit: Optional[str] = None
+    autor: Optional[str] = None
+    fecha: Optional[str] = None
+    huella: Optional[str] = None
+    detector: str = "contenido"  # contenido o ruta
+
+    @property
+    def descripcion(self) -> str:
+        return DESCRIPCION_CATEGORIA.get(self.categoria, self.categoria)
+
+
+def _clave_hallazgo(h: Hallazgo) -> Tuple[str, str, str, str, Optional[str], Optional[int]]:
+    return (h.detector, h.archivo, h.categoria, h.regla, h.huella, h.linea)
+
+
+@dataclass
+class Informe:
+    objetivo: str
+    generado: str
+    hallazgos: List[Hallazgo] = field(default_factory=list)
+    archivos_revisados: int = 0
+    versiones_historial: int = 0
+    omitidos_grandes: List[str] = field(default_factory=list)
+    avisos: List[str] = field(default_factory=list)
+    _solo_en_head: Set[Tuple[str, str, str, str, Optional[str], Optional[int]]] = field(
+        default_factory=set, repr=False, compare=False
+    )
+
+    def conteo(self) -> Dict[str, int]:
+        cuenta = {g: 0 for g in reversed(GRAVEDADES)}
+        for hallazgo in self.hallazgos:
+            cuenta[hallazgo.gravedad] += 1
+        return cuenta
+
+    def como_dict(self) -> Dict:
+        return {
+            "herramienta": "vigia-auditar " + VERSION,
+            "objetivo": self.objetivo,
+            "generado": self.generado,
+            "resumen": self.conteo(),
+            "archivos_revisados": self.archivos_revisados,
+            "versiones_historial": self.versiones_historial,
+            "omitidos_por_tamano": self.omitidos_grandes,
+            "avisos": self.avisos,
+            "hallazgos": [{**asdict(h), "descripcion": h.descripcion} for h in self.hallazgos],
+        }
+
+
+def ocultar_credenciales_url(texto: str) -> str:
+    """Quita usuario y contraseña de una URL antes de mostrarla: https://usuario:token@host → https://***@host."""
+    return re.sub(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@", r"\1***@", texto)
+
+
+# ---------------------------------------------------------------------------
+# Git
+# ---------------------------------------------------------------------------
+
+
+class FallaGit(RuntimeError):
+    pass
+
+
+def _verificar_git() -> None:
+    if shutil.which("git") is None:
+        raise FallaGit("No encuentro el comando git. Instálalo y vuelve a intentar.")
+
+
+def _entorno_git(*, sin_red: bool = True) -> Dict[str, str]:
+    entorno = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    if sin_red:
+        entorno["GIT_NO_LAZY_FETCH"] = "1"
+    return entorno
+
+
+def _argumentos_git_local(repo: Path) -> List[str]:
+    return [
+        "git",
+        "--no-replace-objects",
+        "-c",
+        "core.hooksPath=" + os.devnull,
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "core.quotepath=off",
+        "-c",
+        "safe.directory=*",
+        "-c",
+        "protocol.allow=never",
+        "-C",
+        str(repo),
+    ]
+
+
+def _git(repo: Path, *args: str, entrada: Optional[bytes] = None, aceptados=(0,)) -> bytes:
+    _verificar_git()
+    comando = [*_argumentos_git_local(repo), *args]
+    resultado = subprocess.run(
+        comando,
+        input=entrada,
+        capture_output=True,
+        check=False,
+        env=_entorno_git(sin_red=True),
+    )
+    if resultado.returncode not in aceptados:
+        lineas = resultado.stderr.decode("utf-8", "replace").strip().splitlines()
+        detalle = ocultar_credenciales_url(lineas[-1]) if lineas else ""
+        raise FallaGit(f"git {args[0]} falló ({resultado.returncode}). {detalle}".strip())
+    return resultado.stdout
+
+
+def _terminar_proceso(proceso: subprocess.Popen, completo: bool = False) -> None:
+    if not completo and proceso.poll() is None:
+        proceso.terminate()
+    try:
+        proceso.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proceso.kill()
+        proceso.wait()
+
+
+def _drenar_stderr(
+    flujo: Optional[BinaryIO], limite: int = 16384
+) -> Tuple[Optional[threading.Thread], bytearray]:
+    """Consume stderr en segundo plano para evitar deadlocks y conserva los últimos ``limite`` bytes."""
+    acumulado = bytearray()
+    if flujo is None:
+        return None, acumulado
+
+    def consumir() -> None:
+        try:
+            while True:
+                bloque = flujo.read(4096)
+                if not bloque:
+                    break
+                if limite > 0:
+                    if len(bloque) >= limite:
+                        acumulado[:] = bloque[-limite:]
+                    else:
+                        acumulado.extend(bloque)
+                        exceso = len(acumulado) - limite
+                        if exceso > 0:
+                            del acumulado[:exceso]
+        except OSError:
+            pass
+        finally:
+            try:
+                flujo.close()
+            except OSError:
+                pass
+
+    hilo = threading.Thread(target=consumir, daemon=True)
+    hilo.start()
+    return hilo, acumulado
+
+
+def _leer_nul(flujo: BinaryIO) -> Iterator[bytes]:
+    """Lee entradas terminadas en byte nulo sin cargar toda la salida en memoria."""
+    resto = b""
+    while True:
+        bloque = flujo.read(65536)
+        if not bloque:
+            if resto:
+                yield resto
+            break
+        partes = (resto + bloque).split(b"\0")
+        resto = partes.pop()
+        for parte in partes:
+            yield parte
+
+
+def _hashes_blob_git(datos: bytes) -> Set[str]:
+    """Calcula el hash del objeto blob de git (incluyendo variante LF si en disco hay CRLF)."""
+    variantes = {datos}
+    if b"\r\n" in datos:
+        variantes.add(datos.replace(b"\r\n", b"\n"))
+    hashes: Set[str] = set()
+    for variante in variantes:
+        cabecera = f"blob {len(variante)}\0".encode("ascii")
+        hashes.add(hashlib.sha1(cabecera + variante).hexdigest())
+        hashes.add(hashlib.sha256(cabecera + variante).hexdigest())
+    return hashes
+
+
+def es_repo_git(carpeta: Path) -> bool:
+    _verificar_git()
+    comando = [*_argumentos_git_local(carpeta), "rev-parse", "--git-dir"]
+    entorno = {**_entorno_git(sin_red=True), "LC_MESSAGES": "C", "LANGUAGE": "C"}
+    try:
+        resultado = subprocess.run(
+            comando,
+            capture_output=True,
+            check=False,
+            env=entorno,
+        )
+    except OSError as error:
+        raise FallaGit(f"No pude ejecutar git rev-parse: {error.strerror or error}") from error
+    if resultado.returncode == 0:
+        return resultado.stdout.strip() != b""
+    stderr_texto = resultado.stderr.decode("utf-8", "replace")
+    if "not a git repository" in stderr_texto.casefold():
+        return False
+    lineas = stderr_texto.strip().splitlines()
+    detalle = ocultar_credenciales_url(lineas[-1]) if lineas else ""
+    raise FallaGit(f"git rev-parse falló ({resultado.returncode}). {detalle}".strip())
+
+
+def _contexto_repo_local(carpeta: Path) -> Tuple[bool, Path, str]:
+    """Devuelve (es_bare, raiz_para_gitignore, prefijo_subcarpeta)."""
+    es_bare = _git(carpeta, "rev-parse", "--is-bare-repository").strip() == b"true"
+    if es_bare:
+        return True, carpeta, ""
+    salida_raiz = _git(carpeta, "rev-parse", "--show-toplevel").decode("utf-8", "replace").strip()
+    if not salida_raiz:
+        return True, carpeta, ""
+    raiz = Path(salida_raiz).resolve()
+    carpeta_resuelta = carpeta.resolve()
+    try:
+        relativa = carpeta_resuelta.relative_to(raiz).as_posix()
+    except ValueError:
+        relativa = "."
+    prefijo = "" if relativa in ("", ".") else relativa.rstrip("/") + "/"
+    return False, raiz, prefijo
+
+
+def _recortar_prefijo(ruta: str, prefijo: str) -> Optional[str]:
+    if not prefijo:
+        return ruta
+    return ruta[len(prefijo) :] if ruta.startswith(prefijo) else None
+
+
+def es_url(objetivo: str) -> bool:
+    return bool(re.match(r"(?i)^(?:https?|ssh|git|file)://|^[A-Za-z0-9_][\w.-]*@[A-Za-z0-9_][\w.-]*:.", objetivo))
+
+
+def clonar(url: str, destino: Path) -> Path:
+    """Clona sin checkout (solo objetos) para revisar todas las ramas. Usa las credenciales que ya tenga git."""
+    _verificar_git()
+    print(f"Clonando {ocultar_credenciales_url(url)} ...", file=sys.stderr)
+    comando = [
+        "git",
+        "-c",
+        "core.hooksPath=" + os.devnull,
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "protocol.ext.allow=never",
+        "clone",
+        "--bare",
+        "--quiet",
+        "--",
+        url,
+        str(destino),
+    ]
+    resultado = subprocess.run(
+        comando,
+        capture_output=True,
+        check=False,
+        env=_entorno_git(sin_red=False),
+    )
+    if resultado.returncode != 0:
+        detalle = ocultar_credenciales_url(resultado.stderr.decode("utf-8", "replace").strip())
+        raise FallaGit("No pude clonar el repositorio. " + detalle)
+    return destino
+
+
+def _leer_blobs(repo: Path, ids: List[str]) -> Iterator[Tuple[str, bytes]]:
+    """Entrega (id, contenido) leyendo los objetos de git en un solo proceso aislado."""
+    if not ids:
+        return
+    _verificar_git()
+    proceso = subprocess.Popen(
+        [*_argumentos_git_local(repo), "cat-file", "--batch"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=_entorno_git(sin_red=True),
+    )
+
+    def escribir() -> None:
+        try:
+            assert proceso.stdin is not None
+            for objeto in ids:
+                proceso.stdin.write(objeto.encode("ascii") + b"\n")
+            proceso.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+
+    hilo = threading.Thread(target=escribir, daemon=True)
+    hilo.start()
+    salida = proceso.stdout
+    assert salida is not None
+    completo = False
+    try:
+        for _ in ids:
+            linea_cabecera = salida.readline()
+            if not linea_cabecera:
+                break
+            cabecera = linea_cabecera.split()
+            if len(cabecera) < 3 or not cabecera[2].isdigit():
+                continue
+            tamano = int(cabecera[2])
+            contenido = salida.read(tamano)
+            salida.read(1)  # salto de línea final
+            yield cabecera[0].decode("ascii", "replace"), contenido
+        completo = True
+    finally:
+        try:
+            if proceso.stdin:
+                proceso.stdin.close()
+        except OSError:
+            pass
+        salida.close()
+        _terminar_proceso(proceso, completo=completo)
+        hilo.join(timeout=5)
+
+
+def _arbol_head(repo: Path, prefijo: str = "") -> Dict[str, str]:
+    """{ruta: id del blob} de la versión confirmada actual (HEAD)."""
+    try:
+        salida = _git(repo, "ls-tree", "-r", "-z", "--full-tree", "HEAD")
+    except FallaGit:
+        return {}  # Repositorio sin commits aún.
+    arbol: Dict[str, str] = {}
+    for entrada in salida.split(b"\0"):
+        if not entrada:
+            continue
+        meta, _, ruta = entrada.partition(b"\t")
+        partes_meta = meta.split()
+        if len(partes_meta) != 3:
+            continue
+        modo, tipo, objeto = partes_meta
+        if tipo == b"blob" and modo in (b"100644", b"100755"):
+            ruta_rel = _recortar_prefijo(ruta.decode("utf-8", "replace"), prefijo)
+            if ruta_rel is not None:
+                arbol[ruta_rel] = objeto.decode("ascii", "replace")
+    return arbol
+
+
+def _tamanos_blobs_historial(repo: Path) -> Dict[str, int]:
+    """Obtiene {id del blob: tamaño} de todos los objetos alcanzables en flujo continuo."""
+    _verificar_git()
+    rev_list = subprocess.Popen(
+        [*_argumentos_git_local(repo), "rev-list", "--objects", "--all", "--no-object-names"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_entorno_git(sin_red=True),
+    )
+    cat_file = subprocess.Popen(
+        [*_argumentos_git_local(repo), "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_entorno_git(sin_red=True),
+    )
+
+    hilo_err_rev, err_rev = _drenar_stderr(rev_list.stderr)
+    hilo_err_cat, err_cat = _drenar_stderr(cat_file.stderr)
+
+    def bombear() -> None:
+        try:
+            assert rev_list.stdout is not None and cat_file.stdin is not None
+            shutil.copyfileobj(rev_list.stdout, cat_file.stdin, 65536)
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            for tuberia in (rev_list.stdout, cat_file.stdin):
+                try:
+                    if tuberia:
+                        tuberia.close()
+                except OSError:
+                    pass
+
+    hilo = threading.Thread(target=bombear, daemon=True)
+    hilo.start()
+    blobs: Dict[str, int] = {}
+    completo = False
+    try:
+        assert cat_file.stdout is not None
+        for linea in cat_file.stdout:
+            partes = linea.split()
+            if len(partes) == 3 and partes[1] == b"blob" and partes[2].isdigit():
+                blobs[partes[0].decode("ascii", "replace")] = int(partes[2])
+        completo = True
+    finally:
+        if cat_file.stdout:
+            cat_file.stdout.close()
+        _terminar_proceso(cat_file, completo=completo)
+        _terminar_proceso(rev_list, completo=completo)
+        hilo.join(timeout=5)
+        if hilo_err_rev:
+            hilo_err_rev.join(timeout=5)
+        if hilo_err_cat:
+            hilo_err_cat.join(timeout=5)
+    if rev_list.returncode != 0:
+        lineas = bytes(err_rev).decode("utf-8", "replace").strip().splitlines()
+        detalle = ocultar_credenciales_url(lineas[-1]) if lineas else ""
+        raise FallaGit(f"git rev-list falló ({rev_list.returncode}). {detalle}".strip())
+    if cat_file.returncode != 0:
+        lineas = bytes(err_cat).decode("utf-8", "replace").strip().splitlines()
+        detalle = ocultar_credenciales_url(lineas[-1]) if lineas else ""
+        raise FallaGit(f"git cat-file falló ({cat_file.returncode}). {detalle}".strip())
+    return blobs
+
+
+@dataclass
+class _IndiceHistorial:
+    tamanos: Dict[str, int]
+    rutas_por_blob: Dict[str, Set[str]]
+    primer_commit_blob: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]]
+    primer_commit_blob_ruta: Dict[Tuple[str, str], Tuple[Optional[str], Optional[str], Optional[str]]]
+    orden_antiguedad_blob: Dict[str, int]
+    rutas_historicas: Set[str]
+    primer_commit_ruta: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]]
+
+
+def _indexar_historial(repo: Path, prefijo: str = "") -> _IndiceHistorial:
+    """Recorre el historial en un solo proceso en streaming para mapear blobs, rutas y commits."""
+    blobs = _tamanos_blobs_historial(repo)
+    if not blobs:
+        return _IndiceHistorial({}, {}, {}, {}, {}, set(), {})
+
+    proceso = subprocess.Popen(
+        [
+            *_argumentos_git_local(repo),
+            "log",
+            "--all",
+            "--format=%x00COMMIT%x1f%h%x1f%an%x1f%ad%x00",
+            "--date=short",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            "-m",
+            "--root",
+            "-z",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_entorno_git(sin_red=True),
+    )
+    hilo_err_log, err_log = _drenar_stderr(proceso.stderr)
+    rutas_por_blob: Dict[str, Set[str]] = {}
+    primer_commit_blob: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]] = {}
+    primer_commit_blob_ruta: Dict[Tuple[str, str], Tuple[Optional[str], Optional[str], Optional[str]]] = {}
+    orden_antiguedad_blob: Dict[str, int] = {}
+    rutas_historicas: Set[str] = set()
+    primer_commit_ruta: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]] = {}
+    commit_actual: Tuple[Optional[str], Optional[str], Optional[str]] = (None, None, None)
+    indice_commit = 0
+    completo = False
+    try:
+        assert proceso.stdout is not None
+        tokens = _leer_nul(proceso.stdout)
+        for trozo in tokens:
+            meta = trozo.lstrip(b"\r\n")
+            if not meta:
+                continue
+            if meta.startswith(b"COMMIT\x1f"):
+                partes = meta.decode("utf-8", "replace").split("\x1f", 3)
+                if len(partes) == 4:
+                    commit_actual = (partes[1], partes[2], partes[3])
+                    indice_commit += 1
+            elif meta.startswith(b":"):
+                ruta_bytes = next(tokens, None)
+                if ruta_bytes is None:
+                    break
+                campos = meta.split()
+                if len(campos) < 5:
+                    continue
+                nuevo = campos[3].decode("ascii", "replace")
+                estado = campos[4]
+                if estado.startswith((b"R", b"C")):
+                    destino_bytes = next(tokens, None)
+                    if destino_bytes is not None:
+                        ruta_bytes = destino_bytes
+                ruta_rel = _recortar_prefijo(ruta_bytes.decode("utf-8", "replace"), prefijo)
+                if ruta_rel is None:
+                    continue
+                if nuevo in blobs:
+                    rutas_por_blob.setdefault(nuevo, set()).add(ruta_rel)
+                    primer_commit_blob[nuevo] = commit_actual
+                    primer_commit_blob_ruta[(nuevo, ruta_rel)] = commit_actual
+                    orden_antiguedad_blob[nuevo] = indice_commit
+                if estado.startswith(b"A"):
+                    rutas_historicas.add(ruta_rel)
+                    if clasificar_ruta(ruta_rel):
+                        primer_commit_ruta[ruta_rel] = commit_actual
+        completo = True
+    finally:
+        if proceso.stdout:
+            proceso.stdout.close()
+        _terminar_proceso(proceso, completo=completo)
+        if hilo_err_log:
+            hilo_err_log.join(timeout=5)
+    if proceso.returncode != 0:
+        lineas = bytes(err_log).decode("utf-8", "replace").strip().splitlines()
+        detalle = ocultar_credenciales_url(lineas[-1]) if lineas else ""
+        raise FallaGit(f"git log falló ({proceso.returncode}). {detalle}".strip())
+
+    if prefijo:
+        tamanos_filtrados = {obj: blobs[obj] for obj in rutas_por_blob}
+        rutas_completas = rutas_por_blob
+    else:
+        tamanos_filtrados = blobs
+        rutas_completas = {obj: rutas_por_blob.get(obj, {"(ruta desconocida)"}) for obj in blobs}
+
+    return _IndiceHistorial(
+        tamanos=tamanos_filtrados,
+        rutas_por_blob=rutas_completas,
+        primer_commit_blob=primer_commit_blob,
+        primer_commit_blob_ruta=primer_commit_blob_ruta,
+        orden_antiguedad_blob=orden_antiguedad_blob,
+        rutas_historicas=rutas_historicas,
+        primer_commit_ruta=primer_commit_ruta,
+    )
+
+
+def _primer_commit(repo: Path, objeto: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Respaldo para objetos sin entrada en git log (p. ej. etiqueta directa a un blob)."""
+    try:
+        salida = _git(
+            repo, "log", "--all", "--reverse", "--format=%h%x1f%an%x1f%ad", "--date=short", "--find-object=" + objeto
+        ).decode("utf-8", "replace")
+    except FallaGit:
+        return None, None, None
+    primera = salida.splitlines()[0] if salida.strip() else ""
+    partes = primera.split("\x1f")
+    if len(partes) != 3:
+        return None, None, None
+    return partes[0], partes[1], partes[2]
+
+
+# ---------------------------------------------------------------------------
+# Auditorías
+# ---------------------------------------------------------------------------
+
+
+def _hallazgos_de_ruta(ruta: str, lugar: str, commit: Optional[str] = None) -> List[Hallazgo]:
+    return [
+        Hallazgo(f["gravedad"], f["categoria"], f["regla"], ruta, lugar=lugar, commit=commit, detector="ruta")
+        for f in clasificar_ruta(ruta)
+    ]
+
+
+def _hallazgos_de_contenido(datos: bytes, ruta: str, lugar: str, commit: Optional[str] = None) -> List[Hallazgo]:
+    return [
+        Hallazgo(
+            f["gravedad"],
+            f["categoria"],
+            f["regla"],
+            ruta,
+            linea=f["linea"],
+            lugar=lugar,
+            commit=commit,
+            huella=f["huella"],
+        )
+        for f in escanear_contenido(datos, ruta)
+    ]
+
+
+def _archivos_de_carpeta(carpeta: Path) -> Iterator[str]:
+    for raiz, carpetas, archivos in os.walk(carpeta):
+        carpetas[:] = [c for c in carpetas if c not in CARPETAS_OMITIDAS]
+        for nombre in archivos:
+            yield Path(raiz, nombre).relative_to(carpeta).as_posix()
+
+
+def _registrar_omitido_grande(informe: Informe, etiqueta: str) -> None:
+    if etiqueta not in informe.omitidos_grandes:
+        informe.omitidos_grandes.append(etiqueta)
+
+
+def auditar_carpeta(
+    carpeta: Path,
+    informe: Informe,
+    max_bytes: int,
+    patrones_excluir: Tuple[str, ...] = (),
+    usar_git: bool = False,
+    hashes_por_ruta: Optional[Dict[str, Set[str]]] = None,
+) -> Tuple[Set[str], Set[str]]:
+    """Revisa los archivos de hoy en disco y devuelve (rutas_revisadas, hashes_blobs_revisados)."""
+    if usar_git:
+        salida = _git(carpeta, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+        rutas = sorted({r.decode("utf-8", "replace") for r in salida.split(b"\0") if r})
+    else:
+        rutas = sorted(_archivos_de_carpeta(carpeta))
+    rutas_revisadas: Set[str] = set()
+    blobs_revisados: Set[str] = set()
+    for ruta in rutas:
+        if _ruta_excluida(ruta, patrones_excluir):
+            continue
+        archivo = carpeta / ruta
+        try:
+            if not archivo.is_file() or archivo.is_symlink():
+                continue
+            tamano = archivo.stat().st_size
+            rutas_revisadas.add(ruta)
+            if tamano > max_bytes:
+                _registrar_omitido_grande(informe, ruta)
+                informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "actual"))
+                continue
+            datos = archivo.read_bytes()
+        except OSError as error:
+            informe.avisos.append(f"No pude leer {ruta}: {error.strerror or error}")
+            continue
+        informe.archivos_revisados += 1
+        hashes_archivo = _hashes_blob_git(datos)
+        blobs_revisados.update(hashes_archivo)
+        if hashes_por_ruta is not None:
+            hashes_por_ruta[ruta] = hashes_archivo
+        informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "actual"))
+        informe.hallazgos.extend(_hallazgos_de_contenido(datos, ruta, "actual"))
+    return rutas_revisadas, blobs_revisados
+
+
+def auditar_diferencias_head(
+    repo: Path,
+    informe: Informe,
+    max_bytes: int,
+    rutas_disco: Set[str],
+    blobs_disco: Set[str],
+    patrones_excluir: Tuple[str, ...] = (),
+    prefijo: str = "",
+    hashes_por_ruta: Optional[Dict[str, Set[str]]] = None,
+) -> Tuple[Set[str], Set[str]]:
+    """Cruza los hallazgos en disco contra HEAD y revisa archivos/versiones confirmadas modificadas o borradas."""
+    arbol = _arbol_head(repo, prefijo=prefijo)
+    rutas_cubiertas = set(rutas_disco)
+    blobs_cubiertos = set(blobs_disco)
+    if not arbol:
+        return rutas_cubiertas, blobs_cubiertos
+
+    for hallazgo in informe.hallazgos:
+        if hallazgo.lugar != "actual" or hallazgo.archivo not in arbol:
+            continue
+        if hallazgo.detector == "ruta":
+            hallazgo.commit = "HEAD"
+        elif hallazgo.detector == "contenido":
+            objeto_head = arbol[hallazgo.archivo]
+            hashes_ruta = hashes_por_ruta.get(hallazgo.archivo) if hashes_por_ruta is not None else None
+            if (hashes_ruta is not None and objeto_head in hashes_ruta) or (
+                hashes_ruta is None and objeto_head in blobs_disco
+            ):
+                hallazgo.commit = "HEAD"
+
+    pendientes_por_objeto: Dict[str, List[str]] = {}
+    rutas_borradas_disco: Set[str] = set()
+    for ruta, objeto in sorted(arbol.items()):
+        if _ruta_excluida(ruta, patrones_excluir):
+            continue
+        if ruta not in rutas_disco:
+            rutas_borradas_disco.add(ruta)
+            for hallazgo_ruta in _hallazgos_de_ruta(ruta, "actual", commit="HEAD"):
+                informe.hallazgos.append(hallazgo_ruta)
+                informe._solo_en_head.add(_clave_hallazgo(hallazgo_ruta))
+        rutas_cubiertas.add(ruta)
+        coincide_en_disco = (
+            objeto in hashes_por_ruta.get(ruta, ()) if hashes_por_ruta is not None else objeto in blobs_disco
+        )
+        if coincide_en_disco:
+            blobs_cubiertos.add(objeto)
+        else:
+            pendientes_por_objeto.setdefault(objeto, []).append(ruta)
+
+    if not pendientes_por_objeto:
+        return rutas_cubiertas, blobs_cubiertos
+
+    grandes = {
+        objeto for objeto, tamano in _tamanos(repo, list(pendientes_por_objeto)).items() if tamano > max_bytes
+    }
+    a_leer: Dict[str, List[str]] = {}
+    for objeto, rutas in pendientes_por_objeto.items():
+        blobs_cubiertos.add(objeto)
+        if objeto in grandes:
+            for ruta in rutas:
+                etiqueta = ruta if ruta in rutas_borradas_disco else f"{ruta} (HEAD)"
+                _registrar_omitido_grande(informe, etiqueta)
+        else:
+            a_leer[objeto] = rutas
+
+    hallazgos_disco_por_clave: Dict[Tuple[str, str, Optional[str]], List[Hallazgo]] = {}
+    for hallazgo in informe.hallazgos:
+        if hallazgo.detector == "contenido" and hallazgo.lugar == "actual":
+            clave = (hallazgo.archivo, hallazgo.categoria, hallazgo.huella)
+            hallazgos_disco_por_clave.setdefault(clave, []).append(hallazgo)
+
+    vistos_contenido = set(hallazgos_disco_por_clave)
+    for objeto, datos in _leer_blobs(repo, list(a_leer)):
+        for ruta in a_leer.get(objeto, []):
+            if ruta in rutas_borradas_disco:
+                informe.archivos_revisados += 1
+            for hallazgo in _hallazgos_de_contenido(datos, ruta, "actual", commit="HEAD"):
+                clave = (hallazgo.archivo, hallazgo.categoria, hallazgo.huella)
+                if clave in hallazgos_disco_por_clave:
+                    for existente in hallazgos_disco_por_clave[clave]:
+                        existente.commit = "HEAD"
+                elif clave not in vistos_contenido:
+                    vistos_contenido.add(clave)
+                    informe.hallazgos.append(hallazgo)
+                    informe._solo_en_head.add(_clave_hallazgo(hallazgo))
+    return rutas_cubiertas, blobs_cubiertos
+
+
+def auditar_head(
+    repo: Path,
+    informe: Informe,
+    max_bytes: int,
+    patrones_excluir: Tuple[str, ...] = (),
+) -> Tuple[Set[str], Set[str]]:
+    """Revisa la versión actual (HEAD) de un clon sin archivos de trabajo (bare o URL)."""
+    arbol = _arbol_head(repo)
+    arbol_filtrado = {r: obj for r, obj in arbol.items() if not _ruta_excluida(r, patrones_excluir)}
+    rutas_cubiertas = set(arbol_filtrado)
+    blobs_cubiertos = set(arbol_filtrado.values())
+    grandes = {
+        objeto for objeto, tamano in _tamanos(repo, list(blobs_cubiertos)).items() if tamano > max_bytes
+    }
+    por_objeto: Dict[str, List[str]] = {}
+    for ruta, objeto in sorted(arbol_filtrado.items()):
+        informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "actual", commit="HEAD"))
+        if objeto in grandes:
+            _registrar_omitido_grande(informe, ruta)
+        else:
+            por_objeto.setdefault(objeto, []).append(ruta)
+    for objeto, datos in _leer_blobs(repo, list(por_objeto)):
+        for ruta in por_objeto.get(objeto, []):
+            informe.archivos_revisados += 1
+            informe.hallazgos.extend(_hallazgos_de_contenido(datos, ruta, "actual", commit="HEAD"))
+    return rutas_cubiertas, blobs_cubiertos
+
+
+def _tamanos(repo: Path, objetos: List[str]) -> Dict[str, int]:
+    if not objetos:
+        return {}
+    salida = _git(
+        repo, "cat-file", "--batch-check=%(objectname) %(objectsize)", entrada="\n".join(objetos).encode() + b"\n"
+    )
+    tamanos: Dict[str, int] = {}
+    for fila in salida.decode("utf-8", "replace").splitlines():
+        partes = fila.split()
+        if len(partes) == 2 and partes[1].isdigit():
+            tamanos[partes[0]] = int(partes[1])
+    return tamanos
+
+
+def auditar_historial(
+    repo: Path,
+    informe: Informe,
+    max_bytes: int,
+    *,
+    rutas_actuales: Optional[Set[str]] = None,
+    blobs_actuales: Optional[Set[str]] = None,
+    patrones_excluir: Tuple[str, ...] = (),
+    umbral: str = "low",
+    prefijo: str = "",
+    max_commits_buscados: int = 300,
+) -> None:
+    """Revisa cada versión y ruta histórica en todas las ramas que no esté ya cubierta en la versión actual."""
+    if rutas_actuales is None or blobs_actuales is None:
+        arbol = _arbol_head(repo, prefijo=prefijo)
+        arbol_filtrado = {r: obj for r, obj in arbol.items() if not _ruta_excluida(r, patrones_excluir)}
+        if rutas_actuales is None:
+            rutas_actuales = set(arbol_filtrado)
+        if blobs_actuales is None:
+            blobs_actuales = set(arbol_filtrado.values())
+
+    indice = _indexar_historial(repo, prefijo=prefijo)
+    orden_minimo = ORDEN[umbral]
+
+    for ruta in sorted(indice.rutas_historicas - rutas_actuales):
+        if _ruta_excluida(ruta, patrones_excluir):
+            continue
+        de_ruta = [h for h in _hallazgos_de_ruta(ruta, "historial") if ORDEN[h.gravedad] >= orden_minimo]
+        if de_ruta:
+            commit, autor, fecha = indice.primer_commit_ruta.get(ruta, (None, None, None))
+            for hallazgo in de_ruta:
+                hallazgo.commit, hallazgo.autor, hallazgo.fecha = commit, autor, fecha
+            informe.hallazgos.extend(de_ruta)
+
+    rutas_validas_por_blob: Dict[str, List[str]] = {}
+    pendientes: List[str] = []
+    for objeto, tamano in indice.tamanos.items():
+        if objeto in blobs_actuales:
+            continue
+        rutas_validas = sorted(r for r in indice.rutas_por_blob.get(objeto, ()) if not _ruta_excluida(r, patrones_excluir))
+        if not rutas_validas:
+            continue
+        if tamano > max_bytes:
+            for ruta in rutas_validas:
+                if ruta != "(ruta desconocida)":
+                    _registrar_omitido_grande(informe, f"{ruta} (historial)")
+            continue
+        rutas_validas_por_blob[objeto] = rutas_validas
+        pendientes.append(objeto)
+
+    # Se procesan primero los blobs más antiguos para atribuir cada secreto al primer commit que lo introdujo.
+    pendientes.sort(key=lambda obj: -indice.orden_antiguedad_blob.get(obj, -1))
+    informe.versiones_historial = len(pendientes)
+
+    vistos_contenido = {
+        (h.archivo, h.categoria, h.huella) for h in informe.hallazgos if h.detector == "contenido"
+    }
+    busquedas_respaldo = 0
+    truncado_respaldo = False
+    for objeto, datos in _leer_blobs(repo, pendientes):
+        rutas_objeto = rutas_validas_por_blob[objeto]
+        hallazgos_blob: List[Hallazgo] = []
+        for ruta in rutas_objeto:
+            for hallazgo in _hallazgos_de_contenido(datos, ruta, "historial"):
+                if ORDEN[hallazgo.gravedad] < orden_minimo:
+                    continue
+                clave = (hallazgo.archivo, hallazgo.categoria, hallazgo.huella)
+                if clave in vistos_contenido:
+                    continue
+                vistos_contenido.add(clave)
+                hallazgos_blob.append(hallazgo)
+        if not hallazgos_blob:
+            continue
+        respaldo_blob: Optional[Tuple[Optional[str], Optional[str], Optional[str]]] = None
+        for hallazgo in hallazgos_blob:
+            commit_info = indice.primer_commit_blob_ruta.get((objeto, hallazgo.archivo))
+            if commit_info is None:
+                commit_info = indice.primer_commit_blob.get(objeto)
+            if commit_info is None:
+                if respaldo_blob is None:
+                    if busquedas_respaldo < max_commits_buscados:
+                        respaldo_blob = _primer_commit(repo, objeto)
+                        busquedas_respaldo += 1
+                    else:
+                        respaldo_blob = (None, None, None)
+                        truncado_respaldo = True
+                commit_info = respaldo_blob
+            hallazgo.commit, hallazgo.autor, hallazgo.fecha = commit_info
+            informe.hallazgos.append(hallazgo)
+
+    if truncado_respaldo:
+        informe.avisos.append(
+            f"Hay muchos objetos sueltos en el historial; solo busqué el commit de los primeros {max_commits_buscados}."
+        )
+    if (repo / "shallow").exists() or (repo / ".git" / "shallow").exists():
+        informe.avisos.append("El clon es superficial (shallow): el historial está incompleto.")
+
+
+def _gitignore_cubre_env(contenido: str) -> bool:
+    """Comprueba si las reglas efectivas de .gitignore ignoran el archivo «.env»."""
+    cubre = False
+    for linea in contenido.splitlines():
+        limpia = linea.strip()
+        if not limpia or limpia.startswith("#"):
+            continue
+        if limpia.startswith("!"):
+            negada = limpia[1:].strip().lstrip("/")
+            if negada in (".env", "*.env", ".env*", "**/.env", "**/*.env"):
+                cubre = False
+            continue
+        if re.match(r"^/?(?:\*\*/)?(?:\*\.env|\.env\*?)$", limpia):
+            cubre = True
+    return cubre
+
+
+def _avisar_gitignore(contenido: Optional[str], informe: Informe) -> None:
+    if contenido is None:
+        informe.avisos.append("No hay .gitignore en la raíz: nada impide versionar .env o llaves por error.")
+    elif not _gitignore_cubre_env(contenido):
+        informe.avisos.append(".gitignore no cubre .env: conviene añadir «.env» y «.env.*» con «!.env.example».")
+
+
+def revisar_gitignore(carpeta: Path, informe: Informe) -> None:
+    """Avisa si .gitignore en disco no existe o no cubre «.env»."""
+    gitignore = carpeta / ".gitignore"
+    if not gitignore.is_file():
+        _avisar_gitignore(None, informe)
+        return
+    try:
+        contenido = gitignore.read_text("utf-8", "replace")
+    except OSError:
+        return
+    _avisar_gitignore(contenido, informe)
+
+
+def revisar_gitignore_head(repo: Path, informe: Informe) -> None:
+    """Avisa si HEAD en un clon bare o remoto no tiene .gitignore o no cubre «.env»."""
+    arbol = _arbol_head(repo)
+    if not arbol:
+        return
+    objeto = arbol.get(".gitignore")
+    if objeto is None:
+        _avisar_gitignore(None, informe)
+        return
+    for _, datos in _leer_blobs(repo, [objeto]):
+        _avisar_gitignore(datos.decode("utf-8", "replace"), informe)
+        break
+
+
+def auditar(
+    objetivo: str,
+    *,
+    historial: bool = True,
+    max_mb: float = MAX_MB_POR_DEFECTO,
+    excluir: Optional[List[str]] = None,
+    umbral: str = "low",
+) -> Informe:
+    """Audita una carpeta local o una URL de git. Es la función principal para usar desde otro script."""
+    if umbral not in ORDEN:
+        raise ValueError(f"Umbral desconocido: {umbral}. Usa uno de {', '.join(GRAVEDADES)}.")
+    if max_mb <= 0:
+        raise ValueError("El tamaño máximo (--max-mb) debe ser mayor que 0.")
+
+    informe = Informe(
+        objetivo=ocultar_credenciales_url(objetivo),
+        generado=datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+    )
+    max_bytes = int(max_mb * 1024 * 1024)
+    patrones_excluir = _normalizar_exclusiones(excluir)
+
+    if es_url(objetivo):
+        temporal = Path(tempfile.mkdtemp(prefix="vigia-"))
+        try:
+            repo = clonar(objetivo, temporal / "repo.git")
+            rutas_act, blobs_act = auditar_head(repo, informe, max_bytes, patrones_excluir)
+            revisar_gitignore_head(repo, informe)
+            if historial:
+                auditar_historial(
+                    repo,
+                    informe,
+                    max_bytes,
+                    rutas_actuales=rutas_act,
+                    blobs_actuales=blobs_act,
+                    patrones_excluir=patrones_excluir,
+                    umbral=umbral,
+                )
+        finally:
+            _borrar(temporal)
+    else:
+        carpeta = Path(objetivo).expanduser().resolve()
+        if not carpeta.is_dir():
+            raise ValueError(f"No existe la carpeta: {carpeta}")
+        if es_repo_git(carpeta):
+            es_bare, raiz_repo, prefijo = _contexto_repo_local(carpeta)
+            if es_bare:
+                rutas_act, blobs_act = auditar_head(carpeta, informe, max_bytes, patrones_excluir)
+                revisar_gitignore_head(carpeta, informe)
+            else:
+                hashes_por_ruta: Dict[str, Set[str]] = {}
+                rutas_disco, blobs_disco = auditar_carpeta(
+                    carpeta,
+                    informe,
+                    max_bytes,
+                    patrones_excluir,
+                    usar_git=True,
+                    hashes_por_ruta=hashes_por_ruta,
+                )
+                rutas_act, blobs_act = auditar_diferencias_head(
+                    carpeta,
+                    informe,
+                    max_bytes,
+                    rutas_disco,
+                    blobs_disco,
+                    patrones_excluir,
+                    prefijo=prefijo,
+                    hashes_por_ruta=hashes_por_ruta,
+                )
+                revisar_gitignore(raiz_repo, informe)
+            if historial:
+                auditar_historial(
+                    carpeta,
+                    informe,
+                    max_bytes,
+                    rutas_actuales=rutas_act,
+                    blobs_actuales=blobs_act,
+                    patrones_excluir=patrones_excluir,
+                    umbral=umbral,
+                    prefijo=prefijo,
+                )
+        else:
+            auditar_carpeta(carpeta, informe, max_bytes, patrones_excluir, usar_git=False)
+            informe.avisos.append("La carpeta no es un repositorio de git: solo revisé los archivos actuales.")
+
+    orden_minimo = ORDEN[umbral]
+    informe.hallazgos = [
+        h
+        for h in informe.hallazgos
+        if ORDEN[h.gravedad] >= orden_minimo and not _ruta_excluida(h.archivo, patrones_excluir)
+    ]
+    informe.hallazgos.sort(key=lambda h: (-ORDEN[h.gravedad], h.lugar != "actual", h.archivo, h.linea or 0))
+    return informe
+
+
+def _borrar(carpeta: Path) -> None:
+    """Borra el clon temporal. En Windows git deja objetos de solo lectura, así que se les quita la marca."""
+
+    def quitar_solo_lectura(funcion, ruta, _error):
+        os.chmod(ruta, stat.S_IWRITE)
+        funcion(ruta)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(carpeta, onexc=quitar_solo_lectura)
+    else:
+        shutil.rmtree(carpeta, onerror=quitar_solo_lectura)
+
+
+# ---------------------------------------------------------------------------
+# Salida
+# ---------------------------------------------------------------------------
+
+
+def _sanitizar_celda_csv(valor: object) -> object:
+    if isinstance(valor, str) and valor.lstrip(" ").startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + valor
+    return valor
+
+
+def imprimir(informe: Informe, umbral: str, limite: int = 200, *, archivo: Optional[TextIO] = None) -> None:
+    salida = archivo if archivo is not None else sys.stdout
+    conteo = informe.conteo()
+    print(file=salida)
+    print("Vigía · auditoría de " + informe.objetivo, file=salida)
+    print(
+        f"Archivos actuales revisados: {informe.archivos_revisados} · "
+        f"versiones antiguas revisadas: {informe.versiones_historial}",
+        file=salida,
+    )
+    print("Hallazgos: " + " · ".join(f"{conteo[g]} {NOMBRE_GRAVEDAD[g]}" for g in conteo), file=salida)
+    print(file=salida)
+    visibles = [h for h in informe.hallazgos if ORDEN[h.gravedad] >= ORDEN[umbral]]
+    if not visibles:
+        print(f"Sin hallazgos desde la gravedad «{umbral}».", file=salida)
+    for hallazgo in visibles[:limite]:
+        lugar = hallazgo.archivo + (f":{hallazgo.linea}" if hallazgo.linea else "")
+        partes = [f"[{NOMBRE_GRAVEDAD[hallazgo.gravedad]}]", hallazgo.descripcion, "·", lugar]
+        if hallazgo.lugar == "historial":
+            partes.append("· solo en historial")
+            if hallazgo.commit:
+                partes.append(f"(commit {hallazgo.commit}, {hallazgo.autor}, {hallazgo.fecha})")
+        elif hallazgo.commit == "HEAD":
+            if _clave_hallazgo(hallazgo) in informe._solo_en_head:
+                partes.append("· confirmado en HEAD (modificado o borrado en disco sin commit)")
+            else:
+                partes.append("· confirmado en HEAD")
+        else:
+            partes.append("· en disco (sin commit)")
+        if hallazgo.huella:
+            partes.append("· huella " + hallazgo.huella)
+        print(" ".join(partes), file=salida)
+    if len(visibles) > limite:
+        print(f"... y {len(visibles) - limite} más. Usa --json o --csv para verlos todos.", file=salida)
+    if informe.omitidos_grandes:
+        print(file=salida)
+        print(
+            "{} archivos grandes sin revisar por dentro (más de --max-mb): {}".format(
+                len(informe.omitidos_grandes), ", ".join(informe.omitidos_grandes[:5])
+            ),
+            file=salida,
+        )
+    for aviso in informe.avisos:
+        print("Aviso: " + aviso, file=salida)
+    if any(h.lugar == "historial" or h.commit == "HEAD" for h in visibles):
+        print(file=salida)
+        print(
+            "Un secreto confirmado en git (en HEAD o en el historial) sigue expuesto para quien clone el repo:",
+            file=salida,
+        )
+        print("rótalo (cámbialo en el proveedor) aunque ya lo hayas quitado de tus archivos locales.", file=salida)
+
+
+def escribir_json(informe: Informe, ruta: Union[Path, str], umbral: str = "low") -> None:
+    filtrado = Informe(
+        objetivo=informe.objetivo,
+        generado=informe.generado,
+        hallazgos=[h for h in informe.hallazgos if ORDEN[h.gravedad] >= ORDEN[umbral]],
+        archivos_revisados=informe.archivos_revisados,
+        versiones_historial=informe.versiones_historial,
+        omitidos_grandes=informe.omitidos_grandes,
+        avisos=informe.avisos,
+    )
+    contenido = json.dumps(filtrado.como_dict(), ensure_ascii=False, indent=2)
+    if str(ruta) == "-":
+        sys.stdout.write(contenido + "\n")
+    else:
+        Path(ruta).write_text(contenido, encoding="utf-8")
+
+
+def escribir_csv(informe: Informe, ruta: Union[Path, str], umbral: str = "low") -> None:
+    columnas = [
+        "gravedad",
+        "descripcion",
+        "categoria",
+        "regla",
+        "archivo",
+        "linea",
+        "lugar",
+        "commit",
+        "autor",
+        "fecha",
+        "huella",
+        "detector",
+    ]
+
+    def volcar(destino: TextIO, *, terminador: Optional[str] = None) -> None:
+        kwargs = {"lineterminator": terminador} if terminador is not None else {}
+        escritor = csv.DictWriter(destino, fieldnames=columnas, **kwargs)
+        escritor.writeheader()
+        for hallazgo in informe.hallazgos:
+            if ORDEN[hallazgo.gravedad] >= ORDEN[umbral]:
+                fila = {**asdict(hallazgo), "descripcion": hallazgo.descripcion}
+                escritor.writerow({clave: _sanitizar_celda_csv(valor) for clave, valor in fila.items()})
+
+    if str(ruta) == "-":
+        buffer = io.StringIO()
+        volcar(buffer, terminador="\n")
+        sys.stdout.write(buffer.getvalue())
+    else:
+        # utf-8-sig para que Excel en Windows muestre bien los acentos.
+        with Path(ruta).open("w", newline="", encoding="utf-8-sig") as archivo:
+            volcar(archivo)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    for flujo in (sys.stdout, sys.stderr):
+        if hasattr(flujo, "reconfigure"):
+            flujo.reconfigure(errors="replace")
+    parser = argparse.ArgumentParser(
+        prog="vigia_auditar",
+        description="Audita un repositorio de git (carpeta local o URL) en busca de secretos y archivos sensibles, "
+        "en la versión actual y en todo el historial. Nunca muestra el valor de un secreto.",
+    )
+    parser.add_argument("objetivo", help="Carpeta local (por ejemplo . o C:\\ruta\\repo) o URL de git.")
+    parser.add_argument("--solo-actual", action="store_true", help="No revisa el historial, solo la versión actual.")
+    parser.add_argument(
+        "--umbral",
+        default="low",
+        choices=GRAVEDADES,
+        help="Gravedad mínima que se muestra, se exporta y hace salir con código 1 (por defecto low).",
+    )
+    parser.add_argument("--json", type=Path, help="Guarda el informe en JSON respetando --umbral (usa '-' para stdout).")
+    parser.add_argument(
+        "--csv", type=Path, help="Guarda los hallazgos en CSV (se abre en Excel) respetando --umbral (usa '-' para stdout)."
+    )
+    parser.add_argument(
+        "--max-mb",
+        type=float,
+        default=MAX_MB_POR_DEFECTO,
+        help=f"Tamaño máximo de archivo que se lee por dentro (por defecto {MAX_MB_POR_DEFECTO} MB).",
+    )
+    parser.add_argument(
+        "--excluir",
+        action="append",
+        default=[],
+        metavar="PATRON",
+        help="Ignora hallazgos en rutas que cumplan el patrón, por ejemplo 'tests/*'. Se puede repetir.",
+    )
+    parser.add_argument("--version", action="version", version="vigia_auditar " + VERSION)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as salida:
+        return SALIDA_LIMPIA if salida.code in (0, None) else SALIDA_USO
+    if args.json and args.csv and str(args.json) == "-" and str(args.csv) == "-":
+        print("No se puede usar '-' simultáneamente en --json y --csv.", file=sys.stderr)
+        return SALIDA_USO
+    try:
+        informe = auditar(
+            args.objetivo,
+            historial=not args.solo_actual,
+            max_mb=args.max_mb,
+            excluir=args.excluir,
+            umbral=args.umbral,
+        )
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return SALIDA_USO
+    except FallaGit as error:
+        print(error, file=sys.stderr)
+        return SALIDA_FALLA
+    salida_a_stdout = (args.json is not None and str(args.json) == "-") or (
+        args.csv is not None and str(args.csv) == "-"
+    )
+    destino_humano = sys.stderr if salida_a_stdout else sys.stdout
+    imprimir(informe, args.umbral, archivo=destino_humano)
+    if args.json:
+        escribir_json(informe, args.json, args.umbral)
+        if str(args.json) != "-":
+            print(f"Informe JSON: {args.json}", file=destino_humano)
+    if args.csv:
+        escribir_csv(informe, args.csv, args.umbral)
+        if str(args.csv) != "-":
+            print(f"Hallazgos CSV: {args.csv}", file=destino_humano)
+    hay = any(ORDEN[h.gravedad] >= ORDEN[args.umbral] for h in informe.hallazgos)
+    return SALIDA_HALLAZGOS if hay else SALIDA_LIMPIA
+
+
+if __name__ == "__main__":
+    sys.exit(main())
