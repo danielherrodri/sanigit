@@ -1,6 +1,8 @@
 # Sanigit
 
-**Auditoría de secretos y archivos sensibles en repositorios Git, 100 % offline, sin dependencias externas y con redacción criptográfica Zero-Leak.**
+**Audita secretos y archivos sensibles en Git. Previsualiza correcciones locales, aplícalas con un respaldo cifrado y deshaz el lote cuando lo necesites.**
+
+La auditoría y la vista previa funcionan con Python y Git. El [saneamiento reversible](#sanear-y-deshacer) está en desarrollo en esta rama y requiere el extra de cifrado para escribir. Las descargas de la versión publicada `v1.0.2` solo incluyen la auditoría.
 
 [![CI y Release](https://img.shields.io/github/actions/workflow/status/danielherrodri/sanigit/release.yml?branch=main&label=CI%20y%20Release)](https://github.com/danielherrodri/sanigit/actions/workflows/release.yml)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](https://github.com/danielherrodri/sanigit/blob/main/pyproject.toml)
@@ -33,7 +35,7 @@ rótalo (cámbialo en el proveedor) aunque ya lo hayas quitado de tus archivos l
 
 ## ¿Por qué Sanigit?
 
-- **Cero dependencias externas (`stdlib` + `git`):** escrito en un único módulo Python 3.8+ usando exclusivamente la librería estándar y el binario `git`. Desplegable sin PyPI en entornos *air-gapped*, runners efímeros, contenedores mínimos y servidores corporativos restringidos.
+- **Auditoría y vista previa sin dependencias externas.** El módulo único funciona con Python 3.8+ y Git, incluso sin PyPI. Solo se importa `cryptography` al crear o recuperar un respaldo.
 - **Escaneo en 3 capas + soporte Git SHA-1 / SHA-256:** inspecciona en una sola pasada:
   1. **Árbol de trabajo en disco** (incluyendo archivos sin seguimiento no ignorados por `.gitignore`).
   2. **`HEAD` confirmado** (distingue secretos sin commit de secretos ya confirmados en `HEAD`, incluso si fueron modificados o borrados localmente sin hacer commit).
@@ -151,9 +153,44 @@ Se evalúan incluso cuando un archivo supera `--max-mb`, evitando que volcados o
 
 ---
 
+## Sanear y deshacer
+
+Desde el código de esta rama, instala el extra en tu entorno virtual con `python -m pip install ".[saneamiento]"`. En los ejemplos, la carpeta actual es el proyecto que quieres revisar. Usa una ruta nueva para el respaldo en una carpeta privada existente fuera de cualquier repositorio.
+
+```bash
+# Ver las acciones propuestas sin escribir
+sanigit . --sanear
+
+# Aplicar y revertir automáticamente si falla la suite de este proyecto Python
+sanigit . --sanear --aplicar ../cambios.sgit --probar python -B -m unittest discover
+
+# Recuperar el lote completo, solo si quieres revertir la corrección
+sanigit . --deshacer ../cambios.sgit
+```
+
+**Antes de aplicar**, revoca o rota cualquier credencial real expuesta y revisa el plan. El comando vuelve a calcularlo con los archivos actuales. Usa `--excluir` para apartar rutas que requieren revisión. Evita editar los archivos mientras se ejecuta el lote.
+
+**Pruebas del proyecto.** Deja `--probar` al final y sustituye el ejemplo por un comando de confianza que ejecute las pruebas de tu proyecto. Se ejecuta desde la carpeta objetivo, sin intérprete de órdenes adicional, sin `SANIGIT_FRASE` y con la salida oculta. Cada ejecución tiene un límite de cinco minutos. Comprueba que la suite descubre casos reales y devuelve un código distinto de cero si falla. Si la primera ejecución falla, Sanigit no aplica cambios. Si la segunda falla, intenta revertir todo el lote y comprueba los originales.
+
+Las pruebas se ejecutan con tus permisos y pueden producir efectos propios que el respaldo no cubre. Úsalas solo en proyectos de confianza. Si omites `--probar`, Sanigit verifica el contenido y la restauración disponible, pero no comprueba el funcionamiento de la aplicación. No ejecuta código del proyecto por iniciativa propia.
+
+| Hallazgo en disco | Acción |
+| --- | --- |
+| Asignación simple de una cadena en el nivel superior de un módulo Python | Sustituye el literal por una lectura de `os.environ` y comprueba la compilación sin ejecutar el módulo. Indica el nombre de cada variable. Si alguna está vacía o ausente, deja el archivo pendiente. Configúralas también en el entorno donde se ejecutará la aplicación. |
+| Valores de cadena en JSON, asignaciones sencillas en archivos de entorno, YAML, INI, properties, conf, cfg y cadenas entrecomilladas en TOML | Reemplaza el valor por `REDACTED`. En una URI compatible conserva el usuario, servidor y base. Valida la sintaxis del JSON. El marcador no autentica ni configura la aplicación. Conecta el servicio a su gestor de secretos y prueba su funcionamiento. |
+| Texto UTF-8 en `.txt` y `.md` | Sustituye las coincidencias detectadas, incluidas las repetidas en la misma línea. |
+| Archivo sensible por su ruta, como `.env` o una llave | Avisa. Para retirar su contenido completo del disco añade `--retirar .env` a la vista previa y al aplicar. Repite la opción con rutas exactas relativas a la carpeta objetivo y separadores `/`. Verifica primero que el proyecto pueda funcionar sin esos archivos. |
+| Referencias de frontend, expresiones complejas, binarios, formatos no compatibles o coincidencias ambiguas | Señala la revisión manual y conserva el archivo. Un retiro explícito por ruta también puede incluir binarios. |
+
+El plan usa los archivos locales que revisaría la auditoría. En Git incluye archivos rastreados y nuevos que Git no ignore. Los enlaces y archivos especiales quedan fuera de la edición. El límite `--max-mb` también se aplica al retiro. Los archivos con avisos pueden quedar pendientes aunque se apliquen otros cambios. El código `1` señala esos pendientes, o cambios propuestos durante una vista previa.
+
+**Recuperación.** Introduce una frase privada de al menos 12 caracteres y consérvala en un gestor de secretos. En automatización puedes inyectar `SANIGIT_FRASE` en el entorno del proceso. El respaldo contiene los originales cifrados con AES-GCM y una clave derivada mediante scrypt. Sanigit comprueba el respaldo antes de escribir, vuelve a leer cada resultado y trata de revertir el lote si falla. Sin la frase o sin el archivo no podrá restaurarlo.
+
+Deshacer requiere la misma carpeta. Comprueba el lote antes de escribir y se detiene ante cambios de contenido o permisos. Puede recuperar un lote interrumpido si los archivos conservan el estado original o el previsto. Se recuperan los bytes, los permisos básicos y la fecha de modificación. No se preservan necesariamente el propietario, las ACL, otros atributos o las fechas de creación y acceso. La restauración puede volver a exponer credenciales. Un corte del sistema puede dejar un lote parcial o un temporal junto al archivo. Conserva el respaldo hasta verificar la recuperación.
+
 ## Comprobar una corrección sin alterar el código
 
-Sanigit informa de los hallazgos. La corrección del código es manual. La herramienta no edita tus fuentes, no prepara cambios ni reescribe commits.
+La auditoría normal es de solo lectura sobre tus fuentes. El saneamiento afecta al disco local. En ambos casos el índice y los commits quedan intactos.
 
 1. Ejecuta `sanigit . --sin-huella` para revisar el disco, `HEAD` y el historial. Para obtener JSON sin crear archivos, añade `--json -`.
 2. Si identificas un secreto real, revócalo o rótalo en el proveedor. Corrige solo el código afectado y ejecuta las pruebas del proyecto.
@@ -233,13 +270,19 @@ jobs:
 sanigit [-h] [--solo-actual] [--staged] [--umbral {low,medium,high,critical}]
         [--json JSON] [--csv CSV] [--max-mb MAX_MB] [--excluir PATRON]
         [--fallar-si-omitidos] [--permitir-omitidos] [--sin-huella] [--version]
-        objetivo
+        [--sanear [--aplicar RESPALDO] [--retirar RUTA] | --deshacer RESPALDO]
+        objetivo [--probar COMANDO ...]
 ```
 
 | Argumento | Por defecto | Descripción |
 | --- | :---: | --- |
 | `objetivo` | *(obligatorio)* | Carpeta local (`.`, `/ruta/repo`, `C:\ruta\repo`) o URL de Git (`https://`, `ssh://`, `git@host:org/repo.git`, `file://`). Las URLs se auditan en un clon `--bare` temporal que se elimina al terminar. |
 | `--solo-actual` | `False` | Omite el escaneo del historial de commits y revisa solo la versión actual (disco + `HEAD`). |
+| `--sanear` | `False` | Previsualiza el saneamiento del disco local sin escribir. Respeta `--umbral`, `--max-mb` y `--excluir`. |
+| `--aplicar RESPALDO` | — | Aplica el plan de `--sanear` tras crear un respaldo cifrado externo. Si no hay cambios, no crea el archivo. |
+| `--retirar RUTA` | — | Incluye un archivo sensible exacto en el plan de retiro. Se puede repetir. |
+| `--probar COMANDO ...` | — | Con `--sanear --aplicar`, ejecuta las pruebas antes y después. Los argumentos restantes pertenecen al comando. Un fallo devuelve `3`. |
+| `--deshacer RESPALDO` | — | Restaura el lote original completo. No admite exclusiones. |
 | `--staged` | `False` | Audita solo el contenido del índice (`git add`), pensado para hooks `pre-commit`: detecta secretos staged aunque ya hayan sido borrados del disco. Requiere un repositorio git con índice. |
 | `--umbral` | `low` | Gravedad mínima (`low`, `medium`, `high`, `critical`) que se imprime, se exporta y activa el código de salida `1`. |
 | `--json RUTA` | — | Crea un archivo nuevo JSON UTF-8 con el informe filtrado por `--umbral`. Con `-`, escribe el JSON en `stdout` y envía el reporte humano a `stderr`. |
@@ -249,7 +292,7 @@ sanigit [-h] [--solo-actual] [--staged] [--umbral {low,medium,high,critical}]
 | `--fallar-si-omitidos` | `True` | Ya es el comportamiento por defecto; se conserva por compatibilidad con scripts existentes. |
 | `--permitir-omitidos` | `False` | No falla por archivos sin revisar por dentro (más de `--max-mb`); solo los reporta. Úsalo a conciencia. |
 | `--sin-huella` | `False` | Omite la huella (`HMAC-SHA256` con clave por ejecución) de cada secreto en la salida (más privacidad; impide correlacionar el mismo secreto en varias ubicaciones). |
-| `--version` | — | Muestra la versión (`sanigit 1.0.2`) y termina con código `0`. |
+| `--version` | — | Muestra la versión instalada y termina con código `0`. |
 | `-h`, `--help` | — | Muestra la ayuda del CLI y termina con código `0`. |
 
 ### Piping a `jq` y esquema JSON real
@@ -290,6 +333,8 @@ $ sanigit . --umbral high --json - | jq '{herramienta, resumen, primer_hallazgo:
 
 ### Códigos de salida
 
+Escribe las opciones completas. Esta rama desactiva las abreviaturas para evitar activar escrituras por accidente. El saneamiento no admite URL, repositorios bare, `--staged`, `--json`, `--csv` ni `--permitir-omitidos`. Al deshacer, `0` indica que se recuperó el lote, incluso si contiene secretos. Un error de respaldo o un conflicto de escritura devuelve `3`.
+
 | Código | Constante | Condición |
 | :---: | --- | --- |
 | `0` | `SALIDA_LIMPIA` | Auditoría completada sin hallazgos con gravedad igual o superior a `--umbral` (o ejecución de `--help` / `--version`). |
@@ -305,6 +350,7 @@ La suite de pruebas construye repositorios Git temporales reales y ensambla todo
 
 ```bash
 # Ejecutar la suite completa de tests (sin escribir bytecode .pyc)
+python3 -m pip install ".[saneamiento]"
 python3 -B -m unittest -v
 
 # Auto-auditar el propio árbol de trabajo del repositorio

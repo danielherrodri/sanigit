@@ -45,6 +45,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Instalar cifrado opcional para las pruebas de saneamiento
+        run: python -m pip install "cryptography>=42"
+
       - name: Ejecutar suite de tests
         run: python -B -m unittest discover -s . -p "test_*.py" -v
 

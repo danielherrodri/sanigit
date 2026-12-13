@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""Sanigit · auditoría de un repositorio desde la consola.
+r"""Sanigit · auditoría y saneamiento reversible de un repositorio desde la consola.
 
 Revisa un repositorio de git (una carpeta local o una URL) y busca:
 
@@ -8,11 +8,12 @@ Revisa un repositorio de git (una carpeta local o una URL) y busca:
   AWS, Google, contraseñas en cadenas de conexión y asignaciones del tipo PASSWORD=...);
 - y lo mismo en HEAD y en todo el historial, no solo en los archivos actuales en disco.
 
-Nunca imprime ni guarda el valor de un secreto: solo dice dónde está (archivo, línea, commit) y qué es.
+La auditoría nunca imprime ni guarda el valor de un secreto. Solo dice dónde está y qué es.
 Lo único que muestra de cada secreto es una huella corta (HMAC-SHA256 con una clave aleatoria de cada
 ejecución) para reconocer el mismo secreto repetido en varios lugares dentro de un mismo informe.
 
-Solo usa Python estándar (3.8 o más) y el comando ``git``. Funciona en Windows, macOS y Linux.
+Auditar y previsualizar solo requieren Python estándar (3.8 o más) y ``git``.
+Aplicar y deshacer requieren ``cryptography`` para el respaldo cifrado externo.
 No envía nada a internet: la única conexión es el ``git clone`` cuando le das una URL.
 
 Ejemplos:
@@ -21,6 +22,9 @@ Ejemplos:
     python sanigit.py . --solo-actual --umbral high
     python sanigit.py carpeta --csv hallazgos.csv
     python sanigit.py . --excluir "tests/*" --excluir "*/fixtures/*"
+    python sanigit.py . --sanear
+    python sanigit.py . --sanear --aplicar ../cambios.sgit --probar python -B -m unittest
+    python sanigit.py . --deshacer ../cambios.sgit
 
 Códigos de salida: 0 sin hallazgos desde el umbral, 1 con hallazgos (o archivos sin revisar por --max-mb),
 2 error de uso, 3 falla de git o de sistema.
@@ -29,7 +33,10 @@ Códigos de salida: 0 sin hallazgos desde el umbral, 1 con hallazgos (o archivos
 from __future__ import annotations
 
 import argparse
+import ast
+import base64
 import csv
+import getpass
 import hashlib
 import hmac
 import io
@@ -39,17 +46,19 @@ import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import warnings
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import BinaryIO, Dict, Iterator, List, Optional, Set, TextIO, Tuple, Union
 
-VERSION = "1.0.2"
+VERSION = "1.1.0.dev0"
 SALIDA_LIMPIA, SALIDA_HALLAZGOS, SALIDA_USO, SALIDA_FALLA = 0, 1, 2, 3
 GRAVEDADES = ("low", "medium", "high", "critical")
 ORDEN = {nombre: posicion for posicion, nombre in enumerate(GRAVEDADES)}
@@ -433,13 +442,11 @@ def entropia(valor: bytes) -> float:
     return -sum(n / total * math.log2(n / total) for n in (valor.count(b) for b in set(valor)))
 
 
-def _extraer_valor(coincidencia: re.Match[bytes]) -> Optional[bytes]:
-    grupos = coincidencia.groupdict()
+def _grupo_valor(coincidencia: re.Match[bytes]) -> Union[str, int]:
     for nombre in ("value", "dq", "sq", "uq"):
-        valor = grupos.get(nombre)
-        if valor is not None:
-            return valor
-    return None
+        if nombre in coincidencia.re.groupindex and coincidencia.start(nombre) >= 0:
+            return nombre
+    return 0
 
 
 def parece_aleatorio(valor: bytes, minimo: float) -> bool:
@@ -512,30 +519,34 @@ def huella(valor: bytes) -> str:
     return hmac.new(_CLAVE_HUELLA, valor, hashlib.sha256).hexdigest()[:12]
 
 
-def escanear_contenido(datos: bytes, ruta: str = "") -> List[Dict]:
-    """Busca secretos en un contenido. Devuelve línea, categoría, gravedad, regla y huella; nunca el valor."""
-    datos = _normalizar_unicode(datos)
+def _coincidencias(datos: bytes, ruta: str) -> Iterator[Tuple[ReglaContenido, int, int, int]]:
+    """Offsets sobre bytes normalizados, antes de agrupar repeticiones en el informe."""
     binario = es_binario(datos)
     config = es_config(ruta)
-    encontrados: Dict[Tuple[int, str, str], Dict] = {}
     for regla in REGLAS_CONTENIDO:
         if (binario and not regla.binario) or (regla.solo_config and not config):
             continue
         for coincidencia in regla.patron.finditer(datos):
             if regla.id == "assignment-quoted" and _clave_con_sufijo_no_secreto(coincidencia):
                 continue
-            captura = _extraer_valor(coincidencia)
+            grupo = _grupo_valor(coincidencia)
             if regla.entropia is not None:
-                if captura is None or not parece_aleatorio(captura, regla.entropia):
+                if not grupo or not parece_aleatorio(coincidencia.group(grupo), regla.entropia):
                     continue
-                secreto = captura
-            else:
-                secreto = captura if captura is not None else coincidencia.group()
-            huella_secreto = huella(secreto)
-            clave = (coincidencia.start(), regla.categoria, huella_secreto)
-            previo = encontrados.get(clave)
-            if previo is None or ORDEN[regla.gravedad] > ORDEN[previo["gravedad"]]:
-                encontrados[clave] = {"regla": regla.id, "gravedad": regla.gravedad, "huella": huella_secreto}
+            yield regla, coincidencia.start(), *coincidencia.span(grupo)
+
+
+def escanear_contenido(datos: bytes, ruta: str = "") -> List[Dict]:
+    """Busca secretos en un contenido. Devuelve línea, categoría, gravedad, regla y huella; nunca el valor."""
+    datos = _normalizar_unicode(datos)
+    binario = es_binario(datos)
+    encontrados: Dict[Tuple[int, str, str], Dict] = {}
+    for regla, inicio, desde, hasta in _coincidencias(datos, ruta):
+        huella_secreto = huella(datos[desde:hasta])
+        clave = (inicio, regla.categoria, huella_secreto)
+        previo = encontrados.get(clave)
+        if previo is None or ORDEN[regla.gravedad] > ORDEN[previo["gravedad"]]:
+            encontrados[clave] = {"regla": regla.id, "gravedad": regla.gravedad, "huella": huella_secreto}
     filas: Dict[Tuple[Optional[int], str, str], Dict] = {}
     linea, posicion = 1, 0
     for (inicio, categoria, huella_secreto), datos_regla in sorted(encontrados.items()):
@@ -931,6 +942,7 @@ def _verificar_git() -> None:
 # ejecutar código arbitrario (p. ej. GIT_SSH_COMMAND, GIT_EXTERNAL_DIFF) o alterar la
 # auditoría (GIT_DIR, GIT_INDEX_FILE). Se eliminan antes de invocar cualquier git.
 _GIT_ENV_PELIGROSAS = (
+    "SANIGIT_FRASE",
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -1488,6 +1500,13 @@ def _registrar_omitido_grande(informe: Informe, etiqueta: str) -> None:
         informe.omitidos_grandes.append(etiqueta)
 
 
+def _rutas_locales(carpeta: Path, usar_git: bool) -> List[str]:
+    if usar_git:
+        salida = _git(carpeta, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+        return sorted({_ruta_bytes_a_texto(r) for r in salida.split(b"\0") if r})
+    return sorted(_archivos_de_carpeta(carpeta))
+
+
 def auditar_carpeta(
     carpeta: Path,
     informe: Informe,
@@ -1497,11 +1516,7 @@ def auditar_carpeta(
     hashes_por_ruta: Optional[Dict[str, Set[str]]] = None,
 ) -> Tuple[Set[str], Set[str]]:
     """Revisa los archivos de hoy en disco y devuelve (rutas_revisadas, hashes_blobs_revisados)."""
-    if usar_git:
-        salida = _git(carpeta, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-        rutas_fs = sorted({_ruta_bytes_a_texto(r) for r in salida.split(b"\0") if r})
-    else:
-        rutas_fs = sorted(_archivos_de_carpeta(carpeta))
+    rutas_fs = _rutas_locales(carpeta, usar_git)
     rutas_revisadas: Set[str] = set()
     blobs_revisados: Set[str] = set()
     for ruta_fs in rutas_fs:
@@ -2190,16 +2205,526 @@ def escribir_csv(informe: Informe, ruta: Union[Path, str], umbral: str = "low") 
             volcar(archivo)
 
 
+# ---------------------------------------------------------------------------
+# Saneamiento reversible. El plan solo contiene archivos de disco.
+# ---------------------------------------------------------------------------
+
+
+class _RevisionManual(Exception):
+    """No hay una transformación inequívoca para este archivo."""
+
+
+@dataclass
+class _Cambio:
+    ruta: str
+    modo: int
+    antes: Optional[bytes] = field(repr=False)
+    despues: Optional[bytes] = field(repr=False)
+    fecha_antes: Optional[int] = None
+    fecha_despues: Optional[int] = None
+
+    def inverso(self) -> _Cambio:
+        return _Cambio(self.ruta, self.modo, self.despues, self.antes, self.fecha_despues, self.fecha_antes)
+
+
+def _tramos(datos: bytes, ruta: str, umbral: str) -> List[Tuple[int, int]]:
+    """Une detectores del mismo literal sin extender una edición a sus delimitadores."""
+    candidatos = sorted(
+        (i, -j, regla.id)
+        for regla, _, i, j in _coincidencias(datos, ruta)
+        if ORDEN[regla.gravedad] >= ORDEN[umbral]
+    )
+    tramos: List[Tuple[int, int]] = []
+    for inicio, negativo, regla in candidatos:
+        fin = -negativo
+        if regla == "connection-password" and re.compile(rb"""@[^/?#\s"'<>]*@""").match(datos, fin):
+            raise _RevisionManual("URI con delimitadores ambiguos")
+        if regla == "frontend-bundle-secret-ref":
+            raise _RevisionManual("referencia de frontend")
+        if tramos and inicio < tramos[-1][1]:
+            if fin > tramos[-1][1]:
+                raise _RevisionManual("coincidencias cruzadas")
+            # Una asignación puede englobar una URI. Conservar el host, usuario y base.
+            if regla == "private-key-header" and b"-----END " not in datos[fin:tramos[-1][1]]:
+                raise _RevisionManual("clave privada incompleta")
+            if regla == "connection-password":
+                tramos[-1] = (inicio, fin)
+            continue
+        if regla == "private-key-header":
+            raise _RevisionManual("clave privada sin límites verificados")
+        tramos.append((inicio, fin))
+    return tramos
+
+
+def _sustituir(datos: bytes, cambios: List[Tuple[int, int, bytes]]) -> bytes:
+    partes = []
+    cursor = 0
+    for inicio, fin, nuevo in cambios:
+        partes.extend((datos[cursor:inicio], nuevo))
+        cursor = fin
+    partes.append(datos[cursor:])
+    return b"".join(partes)
+
+
+def _sanear_python(datos: bytes, tramos: List[Tuple[int, int]]) -> Tuple[bytes, List[str]]:
+    """Solo asignaciones simples de módulo. AST usa offsets de columna en bytes UTF-8."""
+    if re.search(rb"coding[:=]\s*[-\w.]+", b"\n".join(datos.split(b"\n", 2)[:2])):
+        raise _RevisionManual("codificación declarada en Python")
+    arbol = ast.parse(datos)
+    inicios = [0] + [m.end() for m in re.finditer(b"\n", datos)]
+    cambios = []
+    usados = 0
+    variables = []
+    sufijo = max((len(m[1]) + 1 for m in re.finditer(rb"_sanigit_os(_*)", datos)), default=0)
+    alias = "_sanigit_os" + "_" * sufijo
+    for nodo in arbol.body:
+        if usados == len(tramos):
+            break
+        if not isinstance(nodo, ast.Assign) or len(nodo.targets) != 1:
+            continue
+        destino, valor = nodo.targets[0], nodo.value
+        if not isinstance(destino, ast.Name) or not isinstance(valor, ast.Constant):
+            continue
+        if not isinstance(valor.value, str) or not re.fullmatch(r"[a-zA-Z_]\w*", destino.id, re.ASCII):
+            continue
+        i = inicios[valor.lineno - 1] + valor.col_offset
+        j = inicios[valor.end_lineno - 1] + valor.end_col_offset
+        if (i + 1, j - 1) != tramos[usados] or datos[i:i + 1] not in (b"'", b'"'):
+            continue
+        if valor.value.encode() != datos[i + 1:j - 1] or nodo.col_offset != 0:
+            continue
+        if not cambios:
+            salto = b"\r\n" if b"\r\n" in datos else b"\n"
+            pos = inicios[nodo.lineno - 1]
+            cambios.append((pos, pos, b"import os as " + alias.encode() + salto))
+        if (destino.id.upper() == "SANIGIT_FRASE" or destino.id in variables
+                or any(_coincidencias(destino.id.encode(), ""))):
+            raise _RevisionManual("nombre de variable reservado, sensible o repetido")
+        variables.append(destino.id)
+        cambios.append((i, j, f'{alias}.environ["{destino.id}"]'.encode()))
+        usados += 1
+    if usados != len(tramos):
+        raise _RevisionManual("se necesita revisar la expresión Python")
+    resultado = _sustituir(datos, cambios)
+    compile(resultado, "<sanigit>", "exec")
+    return resultado, variables
+
+
+_CADENA_JSON = re.compile(rb'"(?:[^"\\]|\\.)*"')
+_SIGUE_DOS_PUNTOS = re.compile(rb"\s*:")
+_LINEA_CONFIG = re.compile(
+    rb"""[ \t]*(?:export[ \t]+)?[\w.-]+[ \t]*[=:][ \t]*"""
+    rb"""(?:"(?P<dq>[^"\\\r\n]*)"|'(?P<sq>[^'\\\r\n]*)'|(?P<uq>[a-zA-Z0-9_./@:+%?=&~-]+))"""
+    rb"""(?:[ \t]+#[^\r\n]*)?[ \t]*\r?"""
+)
+
+
+def _valores_editables(datos: bytes, ruta: str) -> Iterator[Tuple[int, int]]:
+    if ruta.lower().endswith(".json"):
+        json.loads(datos)
+        for m in _CADENA_JSON.finditer(datos):
+            if not _SIGUE_DOS_PUNTOS.match(datos, m.end()):
+                yield m.start() + 1, m.end() - 1
+    elif es_config(ruta) and not ruta.lower().endswith((".xml", ".jsonc")):
+        offset = 0
+        for linea in datos.split(b"\n"):
+            m = _LINEA_CONFIG.fullmatch(linea)
+            if m and not (ruta.lower().endswith(".toml") and m.group("uq") is not None):
+                i, j = m.span(_grupo_valor(m))
+                yield offset + i, offset + j
+            offset += len(linea) + 1
+    elif ruta.lower().endswith((".txt", ".md")):
+        yield 0, len(datos)
+
+
+def _sanear_texto(datos: bytes, ruta: str, tramos: List[Tuple[int, int]]) -> bytes:
+    valores = _valores_editables(datos, ruta)
+    inicio = fin = -1
+    cambios = []
+    for i, j in tramos:
+        while fin < j:
+            inicio, fin = next(valores, (-1, -1))
+            if inicio < 0:
+                raise _RevisionManual("formato o literal no compatible")
+        if i < inicio or (i > inicio and datos[i - 1:i] == b"\\"):
+            raise _RevisionManual("literal ambiguo")
+        if (i, j) != (inicio, fin) and not ruta.lower().endswith((".txt", ".md")):
+            if not (datos[i - 1:i] == b":" and datos[j:j + 1] == b"@" and b"://" in datos[inicio:i]):
+                raise _RevisionManual("valor compuesto")
+        cambios.append((i, j, b"REDACTED"))
+    resultado = _sustituir(datos, cambios)
+    if ruta.lower().endswith(".json"):
+        json.loads(resultado)
+    return resultado
+
+
+def _proponer(original: bytes, ruta: str, umbral: str) -> Tuple[Optional[bytes], List[str]]:
+    datos = _normalizar_unicode(original)
+    tramos = _tramos(datos, ruta, umbral)
+    if not tramos:
+        return None, []
+    bom = b"\xef\xbb\xbf" if original.startswith(b"\xef\xbb\xbf") else b""
+    if original != bom + datos or b"\0" in datos or b"\r" in datos.replace(b"\r\n", b""):
+        raise _RevisionManual("binario o codificación no compatible")
+    variables = []
+    try:
+        datos.decode("utf-8")
+        if ruta.lower().endswith(".py"):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                resultado, variables = _sanear_python(datos, tramos)
+        else:
+            resultado = _sanear_texto(datos, ruta, tramos)
+    except (SyntaxError, ValueError, RecursionError, OverflowError, Warning):
+        raise _RevisionManual("sintaxis o codificación no verificable") from None
+    if any(ORDEN[r.gravedad] >= ORDEN[umbral] for r, *_ in _coincidencias(resultado, ruta)):
+        raise _RevisionManual("persisten coincidencias después del cambio propuesto")
+    return bom + resultado, variables
+
+
+class _FallaSaneamiento(Exception):
+    pass
+
+
+def _es_enlace(estado: os.stat_result) -> bool:
+    return stat.S_ISLNK(estado.st_mode) or bool(getattr(estado, "st_file_attributes", 0) & 0x400)
+
+
+def _archivo_local(raiz: Path, ruta: str) -> Path:
+    relativa = Path(ruta)
+    if (not relativa.parts or relativa.anchor or relativa.as_posix() != ruta or "\\" in ruta
+            or any(p in ("", ".", "..") or p.rstrip(" .").casefold() == ".git" or ":" in p
+                   for p in relativa.parts)):
+        raise _FallaSaneamiento("Ruta no válida para el saneamiento.")
+    carpeta = raiz
+    for parte in relativa.parts[:-1]:
+        carpeta /= parte
+        estado = carpeta.lstat()
+        if _es_enlace(estado) or not stat.S_ISDIR(estado.st_mode) or os.path.lexists(carpeta / ".git"):
+            raise _FallaSaneamiento("Hay un enlace o un repositorio anidado en la ruta.")
+    if raiz.resolve(strict=True) != raiz or carpeta.resolve(strict=True) != carpeta:
+        raise _FallaSaneamiento("Cambió la carpeta de destino.")
+    return raiz / relativa
+
+
+def _estado_local(archivo: Path) -> Optional[os.stat_result]:
+    try:
+        estado = archivo.lstat()
+    except FileNotFoundError:
+        return None
+    if (_es_enlace(estado) or not stat.S_ISREG(estado.st_mode) or estado.st_nlink != 1
+            or stat.S_IMODE(estado.st_mode) & ~0o777):
+        raise _FallaSaneamiento("Archivo especial, enlace o permisos especiales.")
+    return estado
+
+
+def _comprobar(raiz: Path, cambio: _Cambio) -> Path:
+    archivo = _archivo_local(raiz, cambio.ruta)
+    estado = _estado_local(archivo)
+    if estado is None:
+        if cambio.antes is None:
+            return archivo
+    elif (stat.S_IMODE(estado.st_mode) == cambio.modo and cambio.antes is not None
+          and (cambio.fecha_antes is None or estado.st_mtime_ns == cambio.fecha_antes)
+          and estado.st_size == len(cambio.antes) and archivo.read_bytes() == cambio.antes):
+        return archivo
+    raise _FallaSaneamiento("Cambio externo detectado en " + cambio.ruta)
+
+
+def _escribir_cambio(raiz: Path, cambio: _Cambio) -> None:
+    archivo = _comprobar(raiz, cambio)
+    if cambio.despues is None:
+        archivo.unlink()
+        return
+    fd, nombre = tempfile.mkstemp(dir=archivo.parent, prefix=".sanigit-")
+    temporal = Path(nombre)
+    try:
+        with os.fdopen(fd, "wb") as flujo:
+            flujo.write(cambio.despues)
+            flujo.flush()
+            os.fsync(flujo.fileno())
+        temporal.chmod(cambio.modo)
+        if cambio.fecha_despues is not None:
+            os.utime(temporal, ns=(temporal.stat().st_atime_ns, cambio.fecha_despues))
+        _comprobar(raiz, cambio)
+        if cambio.antes is None:
+            os.link(temporal, archivo)  # Creación exclusiva, sin reemplazar una alta concurrente.
+        else:
+            os.replace(temporal, archivo)
+    finally:
+        temporal.unlink(missing_ok=True)
+
+
+def _probar_proyecto(raiz: Path, comando: List[str]) -> None:
+    """Solo el comando explícito del usuario. Su salida puede contener secretos."""
+    entorno = os.environ.copy()
+    entorno.pop("SANIGIT_FRASE", None)
+    entorno["PYTHONDONTWRITEBYTECODE"] = "1"
+    try:
+        prueba = subprocess.run(
+            comando, cwd=raiz, env=entorno, shell=False, timeout=300,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        raise _FallaSaneamiento("Las pruebas superaron los 300 segundos.") from None
+    except (OSError, ValueError):
+        raise _FallaSaneamiento("No se pudo iniciar el comando de pruebas.") from None
+    if prueba.returncode:
+        raise _FallaSaneamiento(f"Fallaron las pruebas del proyecto (salida {prueba.returncode}).")
+
+
+def _ejecutar_lote(raiz: Path, cambios: List[_Cambio], probar: Optional[List[str]] = None) -> None:
+    for cambio in cambios:
+        _comprobar(raiz, cambio)
+    inversos = []
+    try:
+        for c in cambios:
+            inversos.append(c.inverso())
+            _escribir_cambio(raiz, c)
+        if probar:
+            print("Verificando el proyecto con los cambios...", flush=True)
+            _probar_proyecto(raiz, probar)
+        for inverso in inversos:
+            _comprobar(raiz, inverso)
+    except (Exception, KeyboardInterrupt) as error:
+        for inverso in reversed(inversos):
+            try:
+                _escribir_cambio(raiz, inverso)
+            except (OSError, _FallaSaneamiento):
+                # Puede que la escritura no haya ocurrido. Verificar cada original al final.
+                continue
+        conflictos = []
+        for c in cambios:
+            try:
+                _comprobar(raiz, c)
+            except (OSError, _FallaSaneamiento):
+                conflictos.append(c.ruta)
+        causa = str(error) if isinstance(error, _FallaSaneamiento) else "Operación interrumpida."
+        if conflictos:
+            raise _FallaSaneamiento(causa + " Reversión incompleta. Conserva el respaldo y revisa "
+                                    + ", ".join(conflictos)) from error
+        raise _FallaSaneamiento(causa + " Se revirtieron los cambios del lote.") from error
+
+
+# Las primitivas se cargan solo al aplicar y deshacer. Nunca se pasa una contraseña por argv.
+_CABECERA = b"SANIGIT\x01"
+_FORMATO = struct.Struct("8s16s12s")  # Versión, sal, nonce
+
+
+def _cifrado(sal: bytes, crear: bool):
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+    except ImportError:
+        raise _FallaSaneamiento("Instala el extra sanigit[saneamiento] para aplicar o deshacer.") from None
+    frase = os.environ.get("SANIGIT_FRASE")
+    if frase is None:
+        if not sys.stdin.isatty():
+            raise _FallaSaneamiento("Usa una terminal interactiva o define SANIGIT_FRASE.")
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                frase = getpass.getpass("Frase del respaldo: ")
+                if crear and frase != getpass.getpass("Repite la frase: "):
+                    raise _FallaSaneamiento("Las frases no coinciden.")
+        except getpass.GetPassWarning:
+            raise _FallaSaneamiento("Esta terminal no permite ocultar la frase.") from None
+    if len(frase) < 12:
+        raise _FallaSaneamiento("Usa una frase de al menos 12 caracteres.")
+    clave = Scrypt(salt=sal, length=32, n=2**17, r=8, p=1).derive(frase.encode("utf-8"))
+    return AESGCM(clave)
+
+
+def _digest(datos: Optional[bytes]) -> Optional[str]:
+    return hashlib.sha256(datos).hexdigest() if datos is not None else None
+
+
+def _guardar_respaldo(raiz: Path, ruta: Path, cambios: List[_Cambio]) -> None:
+    destino = _destino_informe(ruta.expanduser())
+    if raiz in destino.parents or es_repo_git(destino.parent):
+        raise _FallaSaneamiento("El respaldo debe ir fuera de la carpeta y de todo repositorio Git.")
+    filas = [
+        [c.ruta, c.modo, c.fecha_antes, base64.b64encode(c.antes).decode("ascii"), _digest(c.despues)]
+        for c in cambios
+    ]
+    datos = json.dumps([str(raiz), filas], separators=(",", ":")).encode("ascii")
+    sal, nonce = os.urandom(16), os.urandom(12)
+    cifrado = _cifrado(sal, crear=True)
+    cabecera = _FORMATO.pack(_CABECERA, sal, nonce)
+    contenido = cabecera + cifrado.encrypt(nonce, datos, cabecera)
+    with open(destino, "xb", opener=lambda p, f: os.open(p, f, 0o600)) as flujo:
+        flujo.write(contenido)
+        flujo.flush()
+        os.fsync(flujo.fileno())
+    if destino.read_bytes() != contenido or cifrado.decrypt(nonce, contenido[_FORMATO.size:], cabecera) != datos:
+        raise _FallaSaneamiento("No pude verificar el respaldo. No se aplicó el plan.")
+
+
+def _leer_respaldo(raiz: Path, ruta: Path) -> List[_Cambio]:
+    ruta = ruta.expanduser()
+    if _estado_local(ruta) is None:
+        raise _FallaSaneamiento("No se encontró el respaldo.")
+    contenido = ruta.read_bytes()
+    if len(contenido) < _FORMATO.size + 16 or not contenido.startswith(_CABECERA):
+        raise _FallaSaneamiento("Formato de respaldo inválido.")
+    cabecera = contenido[:_FORMATO.size]
+    _, sal, nonce = _FORMATO.unpack(cabecera)
+    cifrado = _cifrado(sal, crear=False)
+    from cryptography.exceptions import InvalidTag
+    try:
+        datos = cifrado.decrypt(nonce, contenido[_FORMATO.size:], cabecera)
+        origen, filas = json.loads(datos)
+        if origen != str(raiz):
+            raise _FallaSaneamiento("El respaldo corresponde a otra carpeta.")
+        cambios = []
+        vistos: Set[Path] = set()
+        for nombre, modo, fecha, codificado, esperado in filas:
+            archivo = _archivo_local(raiz, nombre)
+            if archivo in vistos or not isinstance(modo, int) or modo & ~0o777 or not isinstance(fecha, int):
+                raise _FallaSaneamiento("Entrada de respaldo inválida.")
+            vistos.add(archivo)
+            original = base64.b64decode(codificado, validate=True)
+            estado = _estado_local(archivo)
+            actual = archivo.read_bytes() if estado is not None else None
+            if actual == original and stat.S_IMODE(estado.st_mode) == modo and estado.st_mtime_ns == fecha:
+                continue  # Recuperación de una ejecución interrumpida o repetida.
+            if _digest(actual) != esperado or (estado and stat.S_IMODE(estado.st_mode) != modo):
+                raise _FallaSaneamiento("No se sobrescribirá una edición posterior en " + nombre)
+            cambios.append(_Cambio(nombre, modo, actual, original, estado.st_mtime_ns if estado else None, fecha))
+        return cambios
+    except (InvalidTag, ValueError, TypeError, RecursionError):
+        raise _FallaSaneamiento("Frase incorrecta o respaldo dañado. No se modificó el proyecto.") from None
+
+
+def _planear_saneamiento(raiz: Path, con_git: bool, args: argparse.Namespace) -> Tuple[List[_Cambio], int]:
+    patrones = _normalizar_exclusiones(args.excluir)
+    limite = int(args.max_mb * 1024 * 1024)
+    retiros = set(args.retirar)
+    cambios = []
+    pendientes = 0
+    for ruta in _rutas_locales(raiz, con_git):
+        if _ruta_excluida(ruta, patrones) or ruta == ".git":
+            continue
+        visible = _escapar_control(_ruta_visible(ruta))
+        try:
+            try:
+                archivo = _archivo_local(raiz, ruta)
+            except (FileNotFoundError, NotADirectoryError):
+                if con_git:
+                    continue
+                raise
+            estado = _estado_local(archivo)
+            if estado is None and con_git:
+                continue  # Borrado local o checkout parcial.
+            if estado is None:
+                raise _FallaSaneamiento("El archivo desapareció.")
+            if estado.st_size > limite:
+                if any(ORDEN[h.gravedad] >= ORDEN[args.umbral] for h in _hallazgos_de_ruta(ruta, "actual")):
+                    retiros.discard(ruta)
+                    print(f"Ruta sensible · {visible} · aumenta --max-mb antes de retirarla")
+                raise _RevisionManual("supera --max-mb")
+            datos = archivo.read_bytes()
+            if len(datos) != estado.st_size:
+                raise _FallaSaneamiento("Cambió el tamaño durante la lectura.")
+            alertas = [h for h in _hallazgos_de_ruta(ruta, "actual", datos=datos)
+                       if ORDEN[h.gravedad] >= ORDEN[args.umbral]]
+            if ruta in retiros and alertas:
+                retiros.remove(ruta)
+                resultado = None
+                accion = "Retirar del disco"
+            else:
+                if alertas:
+                    print(f"Ruta sensible · {visible} · usa --retirar solo si puedes prescindir del archivo")
+                    pendientes += 1
+                resultado, variables = _proponer(datos, ruta, args.umbral)
+                if resultado is None:
+                    continue
+                accion = "Redactar"
+                if variables:
+                    faltan = [v for v in variables if not os.environ.get(v)]
+                    accion = "Usar entorno (" + ", ".join(variables) + ")"
+                    if faltan:
+                        aviso = "configura primero " + ", ".join(faltan)
+                        if args.aplicar:
+                            raise _RevisionManual(aviso)
+                        accion += " · " + aviso
+            if not estado.st_mode & stat.S_IWUSR:
+                raise _RevisionManual("archivo de solo lectura")
+            cambios.append(_Cambio(ruta, stat.S_IMODE(estado.st_mode), datos, resultado, estado.st_mtime_ns))
+            print(f"{accion} · {visible}")
+        except (_RevisionManual, _FallaSaneamiento) as error:
+            pendientes += 1
+            print(f"Revisar · {visible} · {_escapar_control(str(error))}")
+    if retiros:
+        raise ValueError("Cada --retirar requiere una ruta sensible exacta del plan, sin exclusiones.")
+    return cambios, pendientes
+
+
+def _saneamiento(args: argparse.Namespace) -> int:
+    if args.staged or es_url(args.objetivo) or args.json or args.csv or args.permitir_omitidos:
+        raise ValueError("El saneamiento requiere disco local sin --staged, exportaciones ni --permitir-omitidos.")
+    if not math.isfinite(args.max_mb * 1024 * 1024) or args.max_mb <= 0:
+        raise ValueError("--max-mb debe ser un número positivo y finito.")
+    if not args.sanear and (args.aplicar or args.retirar):
+        raise ValueError("--aplicar y --retirar requieren --sanear.")
+    if args.probar is not None and (not args.probar or not args.aplicar):
+        raise ValueError("--probar requiere --sanear --aplicar y un comando de pruebas al final.")
+    if args.deshacer and (args.excluir or args.umbral != "low" or args.max_mb != MAX_MB_POR_DEFECTO):
+        raise ValueError("--deshacer restaura el lote completo y no admite filtros.")
+    raiz = Path(args.objetivo).expanduser().resolve()
+    if not raiz.is_dir() or any(p.casefold() == ".git" for p in raiz.parts):
+        raise ValueError("Se requiere una carpeta de trabajo local.")
+    con_git = es_repo_git(raiz)
+    if con_git and _git(raiz, "rev-parse", "--is-inside-work-tree").strip() != b"true":
+        raise ValueError("No se pueden sanear metadatos Git ni repositorios bare.")
+    if args.deshacer:
+        cambios = _leer_respaldo(raiz, args.deshacer)
+        _ejecutar_lote(raiz, cambios)
+        print(f"Archivos restaurados y verificados: {len(cambios)}. El contenido original puede incluir secretos.")
+        return SALIDA_LIMPIA
+
+    print("Saneamiento local · el índice, HEAD y el historial quedan fuera del plan.")
+    cambios, pendientes = _planear_saneamiento(raiz, con_git, args)
+    if not args.aplicar:
+        print(f"Vista previa · {len(cambios)} cambio(s) · {pendientes} aviso(s) · sin escrituras.")
+        return SALIDA_HALLAZGOS if cambios or pendientes else SALIDA_LIMPIA
+    if cambios:
+        if args.probar:
+            print("Comprobando las pruebas antes de modificar el proyecto...", flush=True)
+            _probar_proyecto(raiz, args.probar)
+        _guardar_respaldo(raiz, args.aplicar, cambios)
+        _ejecutar_lote(raiz, cambios, args.probar)
+        if args.probar:
+            print("Las pruebas del proyecto pasaron antes y después del saneamiento.")
+        else:
+            print("No se ejecutaron pruebas del proyecto. Usa --probar para comprobar y revertir si fallan.")
+        print("Para deshacer usa --deshacer con el mismo respaldo.")
+    print(f"Cambios verificados en disco: {len(cambios)} · avisos pendientes: {pendientes}.")
+    return SALIDA_HALLAZGOS if pendientes else SALIDA_LIMPIA
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     for flujo in (sys.stdout, sys.stderr):
         if hasattr(flujo, "reconfigure"):
             flujo.reconfigure(errors="replace")
     parser = argparse.ArgumentParser(
         prog="sanigit",
+        allow_abbrev=False,
         description="Audita un repositorio de git (carpeta local o URL) en busca de secretos y archivos sensibles, "
         "en la versión actual y en todo el historial. Nunca muestra el valor de un secreto.",
     )
     parser.add_argument("objetivo", help="Carpeta local (por ejemplo . o C:\\ruta\\repo) o URL de git.")
+    modo = parser.add_mutually_exclusive_group()
+    modo.add_argument("--sanear", action="store_true", help="Previsualiza el saneamiento local sin escribir.")
+    modo.add_argument("--deshacer", type=Path, metavar="RESPALDO",
+                      help="Restaura un lote cifrado si no hay cambios posteriores.")
+    parser.add_argument("--aplicar", type=Path, metavar="RESPALDO",
+                        help="Aplica --sanear tras crear un respaldo cifrado nuevo fuera del proyecto.")
+    parser.add_argument("--retirar", action="append", default=[], metavar="RUTA",
+                        help="Incluye en --sanear el retiro de un archivo sensible por ruta exacta (repetible).")
+    parser.add_argument("--probar", nargs=argparse.REMAINDER, metavar="COMANDO",
+                        help="Al final de --sanear --aplicar, ejecuta un comando de confianza antes y después. "
+                             "Si falla después, revierte el lote.")
     parser.add_argument("--solo-actual", action="store_true", help="No revisa el historial, solo la versión actual.")
     parser.add_argument(
         "--staged",
@@ -2253,6 +2778,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         args = parser.parse_args(argv)
     except SystemExit as salida:
         return SALIDA_LIMPIA if salida.code in (0, None) else SALIDA_USO
+    if args.sanear or args.deshacer or args.aplicar or args.retirar or args.probar is not None:
+        try:
+            return _saneamiento(args)
+        except ValueError as error:
+            print(_escapar_control(str(error)), file=sys.stderr)
+            return SALIDA_USO
+        except (_FallaSaneamiento, FallaGit) as error:
+            print(_escapar_control(str(error)), file=sys.stderr)
+        except (OSError, RuntimeError, OverflowError, EOFError, KeyboardInterrupt):
+            print("No se pudo completar el saneamiento. Comprueba el respaldo, las rutas y permisos.", file=sys.stderr)
+        return SALIDA_FALLA
     if args.fallar_si_omitidos and args.permitir_omitidos:
         print("--fallar-si-omitidos y --permitir-omitidos son incompatibles.", file=sys.stderr)
         return SALIDA_USO

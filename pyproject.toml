@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sanigit"
 dynamic = ["version"]
-description = "Auditoría local de repositorios Git en busca de secretos y archivos sensibles sin dependencias externas."
+description = "Auditoría local de secretos en repositorios Git y saneamiento reversible opcional."
 readme = "README.md"
 requires-python = ">=3.8"
 dependencies = []
@@ -27,6 +27,9 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Security",
 ]
+
+[project.optional-dependencies]
+saneamiento = ["cryptography>=42"]
 
 [project.urls]
 Homepage = "https://github.com/danielherrodri/sanigit"
