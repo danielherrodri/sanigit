@@ -9,8 +9,8 @@ Revisa un repositorio de git (una carpeta local o una URL) y busca:
 - y lo mismo en HEAD y en todo el historial, no solo en los archivos actuales en disco.
 
 Nunca imprime ni guarda el valor de un secreto: solo dice dónde está (archivo, línea, commit) y qué es.
-Lo único que muestra de cada secreto es una huella corta (SHA-256 truncado) para reconocer el mismo
-secreto repetido en varios lugares.
+Lo único que muestra de cada secreto es una huella corta (HMAC-SHA256 con una clave aleatoria de cada
+ejecución) para reconocer el mismo secreto repetido en varios lugares dentro de un mismo informe.
 
 Solo usa Python estándar (3.8 o más) y el comando ``git``. Funciona en Windows, macOS y Linux.
 No envía nada a internet: la única conexión es el ``git clone`` cuando le das una URL.
@@ -22,7 +22,8 @@ Ejemplos:
     python sanigit.py carpeta --csv hallazgos.csv
     python sanigit.py . --excluir "tests/*" --excluir "*/fixtures/*"
 
-Códigos de salida: 0 sin hallazgos desde el umbral, 1 con hallazgos, 2 error de uso, 3 falla de git.
+Códigos de salida: 0 sin hallazgos desde el umbral, 1 con hallazgos (o archivos sin revisar por --max-mb),
+2 error de uso, 3 falla de git o de sistema.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import hmac
 import io
 import json
 import math
@@ -53,7 +55,8 @@ GRAVEDADES = ("low", "medium", "high", "critical")
 ORDEN = {nombre: posicion for posicion, nombre in enumerate(GRAVEDADES)}
 NOMBRE_GRAVEDAD = {"critical": "CRÍTICA", "high": "ALTA", "medium": "MEDIA", "low": "BAJA"}
 MAX_MB_POR_DEFECTO = 5
-CARPETAS_OMITIDAS = {".git", "node_modules", ".venv", "venv", "dist", "build", ".tox", ".mypy_cache"}
+# dist/ y build/ NO se omiten: ahí terminan los bundles de frontend con secretos incrustados.
+CARPETAS_OMITIDAS = {".git", "node_modules", ".venv", "venv", ".tox", ".mypy_cache"}
 
 # ---------------------------------------------------------------------------
 # Reglas de contenido (Sanigit)
@@ -71,9 +74,16 @@ MARCADOR = re.compile(
     rb"todo|none|null|true|false|undefined)$"
 )
 MARCADOR_AQUI = re.compile(rb"(?i)(?:^|[^A-Za-z0-9])(?:here|aqui)(?:$|[^A-Za-z0-9])")
+# Solo referencias inequívocas a variables, plantillas o llamadas; un valor como «$Tr0ngPassw0rd9»,
+# «Passw0rd(12345)» o «{Xk9#mP2!}» es una contraseña real y no debe descartarse.
 REFERENCIA = re.compile(
-    rb"\$\{[^}\r\n]+\}|\$\([^)\r\n]+\)|\{\{[^}\r\n]+\}\}|^\$[A-Za-z_]\w*$|^%\w+%$|^\{(?:env|file):[^{}]+\}$|"
-    rb"^\{[^{}]*\}$|^[\w.]+\(.*\)$|^[A-Za-z][A-Za-z0-9+.-]*://[^@]*$|^(?:\./|~/)"
+    rb"\$\{[^}\r\n]+\}|\$\([^)\r\n]+\)|\{\{[^}\r\n]+\}\}|"
+    rb"^\$(?:[A-Z_][A-Z0-9_]*|[a-z_][a-z0-9_]*)$|^%[A-Za-z_]\w*%$|^\{(?:env|file):[^{}]+\}$|"
+    rb"^\{[A-Za-z_][\w.]*\}$|"
+    rb"^(?:os\.environ|process\.env|ENV|env|environ)\[[^\]\r\n]+\]$|"
+    rb"^[A-Za-z_][\w.]*\(\s*(?:(?:[\"'][^\"'\r\n]*[\"']|[A-Za-z_][\w.]*)"
+    rb"(?:\s*,\s*(?:[\"'][^\"'\r\n]*[\"']|[A-Za-z_][\w.]*|\d+))*)?\s*\)$|"
+    rb"^[A-Za-z][A-Za-z0-9+.-]*://[^@]*$|^(?:\./|~/)"
 )
 ACCESO_ATRIBUTO = re.compile(rb"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$")
 ACCESO_PREFIJO_COMUN = re.compile(rb"(?i)^(?:self|this|cls|process|import|os|sys|env|config|settings|app|req|ctx)\.")
@@ -115,12 +125,18 @@ CLAVE_QUOTED = (
     + PALABRAS.replace(b"_?", b"[_-]?")
     + rb"[\w.-]{0,40})'"
     rb"|"
-    rb"(?<![A-Za-z0-9_\"'])(?P<kb>"
+    # Clave sin comillas con prefijo opcional (db_password, myApiKey, config.api_token, client_secret).
+    # El lookbehind ancla el inicio al comienzo del identificador y los cuantificadores son acotados,
+    # así que el trabajo por posición es constante: sin backtracking cuadrático.
+    rb"(?<![\w.\"'-])(?P<kb>[\w.-]{0,40}?"
     + PALABRAS.replace(b"_?", b"[_-]?")
-    + rb"[\w.-]{0,60})"
+    + rb"[\w.-]{0,40})"
     rb")"
 )
 CLAVE_SUFIJO_NO_SECRETO = re.compile(rb"[_.-]" + SUFIJOS_NO_SECRETO + rb"$", re.IGNORECASE)
+# Sufijo en camelCase: apiKeyUrl, passwordHint, secretTimeout…
+CLAVE_SUFIJO_CAMEL = re.compile(rb"(?<=[a-z0-9])([A-Z][a-z]+)$")
+SUFIJO_NO_SECRETO_EXACTO = re.compile(SUFIJOS_NO_SECRETO + rb"$")
 
 
 def _clave_con_sufijo_no_secreto(coincidencia: re.Match[bytes]) -> bool:
@@ -129,7 +145,10 @@ def _clave_con_sufijo_no_secreto(coincidencia: re.Match[bytes]) -> bool:
     for nombre in ("kdq", "ksq", "kb"):
         clave = grupos.get(nombre)
         if clave is not None:
-            return bool(CLAVE_SUFIJO_NO_SECRETO.search(clave))
+            if CLAVE_SUFIJO_NO_SECRETO.search(clave):
+                return True
+            camel = CLAVE_SUFIJO_CAMEL.search(clave)
+            return bool(camel and SUFIJO_NO_SECRETO_EXACTO.match(camel.group(1).upper()))
     return False
 
 
@@ -483,9 +502,14 @@ def es_binario(datos: bytes) -> bool:
     return b"\0" in datos[:8000]
 
 
+# Clave aleatoria por ejecución: la huella es estable dentro de un mismo informe, pero no se puede
+# confirmar por diccionario (no es un SHA-256 sin sal) ni correlacionar entre corridas distintas.
+_CLAVE_HUELLA = os.urandom(32)
+
+
 def huella(valor: bytes) -> str:
-    """SHA-256 truncado: permite reconocer el mismo secreto en varios lugares sin mostrarlo."""
-    return hashlib.sha256(valor).hexdigest()[:12]
+    """HMAC-SHA256 truncado con clave por ejecución: reconoce el mismo secreto en varios lugares sin revelarlo."""
+    return hmac.new(_CLAVE_HUELLA, valor, hashlib.sha256).hexdigest()[:12]
 
 
 def escanear_contenido(datos: bytes, ruta: str = "") -> List[Dict]:
@@ -657,7 +681,14 @@ REGLAS_RUTA: Tuple[ReglaRuta, ...] = (
         dentro_de=CARPETAS_NAVEGADOR,
     ),
     ReglaRuta(
-        "key-suffix", "key_material", "critical", "suffix", (".key", ".pem", ".p12", ".pfx", ".jks", ".keystore")
+        "key-suffix",
+        "key_material",
+        "critical",
+        "suffix",
+        (".key", ".pem", ".p12", ".pfx", ".jks", ".keystore"),
+        # Certificados públicos y bundles de CA no son material secreto.
+        excluir_nombres=("cacert.pem", "ca-bundle.pem", "ca-certificates.pem", "cert.pem", "fullchain.pem", "chain.pem"),
+        excluir_sufijos=(".pub.pem", ".crt.pem", "-cert.pem", "_cert.pem", ".cert.pem"),
     ),
     ReglaRuta("ssh-identity", "key_material", "critical", "name", ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")),
     ReglaRuta(
@@ -685,7 +716,12 @@ REGLAS_RUTA: Tuple[ReglaRuta, ...] = (
     ),
     ReglaRuta("env-file", "env_file", "critical", "name", (".env",)),
     ReglaRuta(
-        "env-variant", "env_file", "critical", "prefix", (".env.",), excluir_nombres=(".env.example", ".env.sample")
+        "env-variant",
+        "env_file",
+        "critical",
+        "prefix",
+        (".env.",),
+        excluir_sufijos=(".example", ".sample", ".template", ".tpl", ".dist", ".defaults"),
     ),
     ReglaRuta("env-suffix", "env_file", "high", "suffix", (".env",), excluir_nombres=(".env",)),
     ReglaRuta(
@@ -773,6 +809,9 @@ def _normalizar_exclusiones(patrones: Optional[List[str]]) -> Tuple[str, ...]:
         if limpio.endswith("/"):
             limpio += "*"
         variantes = [limpio]
+        if "/" not in limpio.rstrip("*"):
+            # Sin barra (como en .gitignore): aplica en cualquier nivel, no solo en la raíz.
+            variantes.append("*/" + limpio)
         if limpio.startswith("**/"):
             variantes.append(limpio[3:])
             variantes.append("*/" + limpio[3:])
@@ -789,7 +828,14 @@ def _ruta_excluida(ruta: str, patrones: Tuple[str, ...]) -> bool:
     if not patrones:
         return False
     ruta_posix = ruta.replace("\\", "/").lstrip("/")
+    if _SISTEMA_SIN_MAYUSCULAS:
+        ruta_posix = ruta_posix.casefold()
+        return any(fnmatchcase(ruta_posix, patron.casefold()) for patron in patrones)
     return any(fnmatchcase(ruta_posix, patron) for patron in patrones)
+
+
+# Windows y macOS usan sistemas de archivos que no distinguen mayúsculas por defecto.
+_SISTEMA_SIN_MAYUSCULAS = sys.platform.startswith(("win", "darwin"))
 
 
 # ---------------------------------------------------------------------------
@@ -862,7 +908,8 @@ _PARAMETROS_SENSIBLES = re.compile(
 
 def ocultar_credenciales_url(texto: str) -> str:
     """Redacta credenciales de una URL antes de mostrarla: usuario:contraseña@ y tokens en la query."""
-    texto = re.sub(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@", r"\1***@", texto)
+    # usuario:contraseña@ aunque la contraseña lleve «/» sin codificar; o usuario@ / token@ sin dos puntos.
+    texto = re.sub(r"(?i)\b([a-z][a-z0-9+.-]*://)(?:[^\s@/?#:]*:[^\s@]*|[^\s@/?#]+)@", r"\1***@", texto)
     return _PARAMETROS_SENSIBLES.sub(r"\1***", texto)
 
 
@@ -1382,11 +1429,32 @@ def _primer_commit(repo: Path, objeto: str) -> Tuple[Optional[str], Optional[str
 # ---------------------------------------------------------------------------
 
 
-def _hallazgos_de_ruta(ruta: str, lugar: str, commit: Optional[str] = None) -> List[Hallazgo]:
-    return [
-        Hallazgo(f["gravedad"], f["categoria"], f["regla"], ruta, lugar=lugar, commit=commit, detector="ruta")
-        for f in clasificar_ruta(ruta)
-    ]
+def _ruta_bytes_a_texto(ruta: bytes) -> str:
+    """Ruta de git (bytes) a str sin perder bytes no UTF-8, para poder abrirla en disco o pedirla a git."""
+    return ruta.decode("utf-8", "surrogateescape")
+
+
+def _ruta_visible(ruta: str) -> str:
+    """Forma imprimible (y comparable con HEAD/historial) de una ruta que puede traer bytes no UTF-8."""
+    return ruta.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def _es_paquete_zip(datos: Optional[bytes]) -> bool:
+    return bool(datos) and datos[:4] == b"PK\x03\x04"
+
+
+def _hallazgos_de_ruta(
+    ruta: str, lugar: str, commit: Optional[str] = None, datos: Optional[bytes] = None
+) -> List[Hallazgo]:
+    hallazgos = []
+    for f in clasificar_ruta(ruta):
+        # Un «.key» que es un ZIP es una presentación de Keynote, no una llave privada.
+        if f["regla"] == "key-suffix" and ruta.casefold().endswith(".key") and _es_paquete_zip(datos):
+            continue
+        hallazgos.append(
+            Hallazgo(f["gravedad"], f["categoria"], f["regla"], ruta, lugar=lugar, commit=commit, detector="ruta")
+        )
+    return hallazgos
 
 
 def _hallazgos_de_contenido(datos: bytes, ruta: str, lugar: str, commit: Optional[str] = None) -> List[Hallazgo]:
@@ -1428,15 +1496,19 @@ def auditar_carpeta(
     """Revisa los archivos de hoy en disco y devuelve (rutas_revisadas, hashes_blobs_revisados)."""
     if usar_git:
         salida = _git(carpeta, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-        rutas = sorted({r.decode("utf-8", "replace") for r in salida.split(b"\0") if r})
+        rutas_fs = sorted({_ruta_bytes_a_texto(r) for r in salida.split(b"\0") if r})
     else:
-        rutas = sorted(_archivos_de_carpeta(carpeta))
+        rutas_fs = sorted(_archivos_de_carpeta(carpeta))
     rutas_revisadas: Set[str] = set()
     blobs_revisados: Set[str] = set()
-    for ruta in rutas:
+    for ruta_fs in rutas_fs:
+        # ruta_fs abre el archivo (conserva bytes no UTF-8); ruta es la forma imprimible del informe.
+        ruta = _ruta_visible(ruta_fs)
+        if ruta != ruta_fs:
+            informe.avisos.append(f"Nombre de archivo no UTF-8 (se muestra aproximado): {ruta}")
         if _ruta_excluida(ruta, patrones_excluir):
             continue
-        archivo = carpeta / ruta
+        archivo = carpeta / ruta_fs
         try:
             if not archivo.is_file() or archivo.is_symlink():
                 continue
@@ -1455,7 +1527,7 @@ def auditar_carpeta(
         blobs_revisados.update(hashes_archivo)
         if hashes_por_ruta is not None:
             hashes_por_ruta[ruta] = hashes_archivo
-        informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "actual"))
+        informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "actual", datos=datos))
         informe.hallazgos.extend(_hallazgos_de_contenido(datos, ruta, "actual"))
     return rutas_revisadas, blobs_revisados
 
@@ -1755,22 +1827,28 @@ def auditar_staged(
         salida = _git(repo, "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR")
     except FallaGit:
         return set()
-    rutas = sorted({r.decode("utf-8", "replace") for r in salida.split(b"\0") if r})
-    for ruta in rutas:
+    rutas_fs = sorted({_ruta_bytes_a_texto(r) for r in salida.split(b"\0") if r})
+    rutas: Set[str] = set()
+    for ruta_fs in rutas_fs:
+        ruta = _ruta_visible(ruta_fs)
         if _ruta_excluida(ruta, patrones_excluir):
             continue
-        informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "staged"))
+        rutas.add(ruta)
         try:
-            datos = _git(repo, "show", ":" + ruta)
+            # «:ruta» se pasa a git con los bytes originales (surrogateescape), aunque no sean UTF-8.
+            datos = _git(repo, "show", ":" + ruta_fs)
         except FallaGit:
+            informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "staged"))
             informe.avisos.append(f"No pude leer el contenido staged de {ruta}.")
             continue
         if len(datos) > max_bytes:
+            informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "staged"))
             _registrar_omitido_grande(informe, f"{ruta} (staged)")
             continue
+        informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "staged", datos=datos))
         informe.archivos_revisados += 1
         informe.hallazgos.extend(_hallazgos_de_contenido(datos, ruta, "staged"))
-    return set(rutas)
+    return rutas
 
 
 def auditar(
@@ -1885,14 +1963,34 @@ def auditar(
 def _borrar(carpeta: Path) -> None:
     """Borra el clon temporal. En Windows git deja objetos de solo lectura, así que se les quita la marca."""
 
+    def dar_permiso(ruta: str) -> None:
+        modo = os.lstat(ruta).st_mode
+        if stat.S_ISLNK(modo):
+            return
+        extra = stat.S_IREAD | stat.S_IWRITE | (stat.S_IEXEC if stat.S_ISDIR(modo) else 0)
+        # Se suman permisos (no se reemplazan): a un directorio no se le quita lectura ni ejecución.
+        os.chmod(ruta, stat.S_IMODE(modo) | extra)
+
     def quitar_solo_lectura(funcion, ruta, _error):
-        os.chmod(ruta, stat.S_IWRITE)
+        padre = os.path.dirname(ruta)
+        for objetivo in (padre, ruta):
+            if objetivo and os.path.lexists(objetivo):
+                try:
+                    dar_permiso(objetivo)
+                except OSError:
+                    pass
         funcion(ruta)
 
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(carpeta, onexc=quitar_solo_lectura)
-    else:
-        shutil.rmtree(carpeta, onerror=quitar_solo_lectura)
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(carpeta, onexc=quitar_solo_lectura)
+        else:
+            shutil.rmtree(carpeta, onerror=quitar_solo_lectura)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        # No tapar la excepción original de la auditoría por una limpieza fallida del temporal.
+        print(f"Aviso: no pude borrar el temporal {carpeta}: {error}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -1906,19 +2004,25 @@ def _sanitizar_celda_csv(valor: object) -> object:
     return valor
 
 
-_ESC_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+# C0, DEL, C1 (incluye CSI 0x9b), marcas bidi (Trojan Source) y separadores invisibles.
+_ESC_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]")
 
 
 def _escapar_control(texto: str) -> str:
-    """Escapa caracteres de control para impedir inyección de secuencias ANSI en la terminal."""
-    return _ESC_CONTROL.sub(lambda m: "\\x%02x" % ord(m.group()), texto)
+    """Escapa caracteres de control y bidi para impedir inyección de secuencias en la terminal o en logs de CI."""
+
+    def escapar(m: re.Match[str]) -> str:
+        codigo = ord(m.group())
+        return "\\x%02x" % codigo if codigo <= 0xFF else "\\u%04x" % codigo
+
+    return _ESC_CONTROL.sub(escapar, texto)
 
 
 def imprimir(informe: Informe, umbral: str, limite: int = 200, *, archivo: Optional[TextIO] = None) -> None:
     salida = archivo if archivo is not None else sys.stdout
     conteo = informe.conteo()
     print(file=salida)
-    print("Sanigit · auditoría de " + informe.objetivo, file=salida)
+    print("Sanigit · auditoría de " + _escapar_control(informe.objetivo), file=salida)
     print(
         f"Archivos actuales revisados: {informe.archivos_revisados} · "
         f"versiones antiguas revisadas: {informe.versiones_historial}",
@@ -2066,20 +2170,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--fallar-si-omitidos",
         action="store_true",
-        help="Devuelve código 1 si algún archivo quedó sin revisar por dentro por superar --max-mb, en lugar de "
-        "pasar en silencio (evita evasión por tamaño).",
+        help="(Ya es el comportamiento por defecto; se conserva por compatibilidad.) Devuelve código 1 si algún "
+        "archivo quedó sin revisar por dentro por superar --max-mb.",
+    )
+    parser.add_argument(
+        "--permitir-omitidos",
+        action="store_true",
+        help="No falla (código 0) por archivos sin revisar por dentro por superar --max-mb; solo los reporta. "
+        "Úsalo a conciencia: rellenar un archivo por encima de --max-mb evita el escaneo de su contenido.",
     )
     parser.add_argument(
         "--sin-huella",
         action="store_true",
-        help="No incluye la huella SHA-256 truncada de cada secreto en la salida (más privacidad; impide "
-        "correlacionar el mismo secreto entre varias ubicaciones).",
+        help="No incluye la huella (HMAC-SHA256 truncado con clave por ejecución) de cada secreto en la salida "
+        "(más privacidad; impide correlacionar el mismo secreto entre varias ubicaciones).",
     )
     parser.add_argument("--version", action="version", version="sanigit " + VERSION)
     try:
         args = parser.parse_args(argv)
     except SystemExit as salida:
         return SALIDA_LIMPIA if salida.code in (0, None) else SALIDA_USO
+    if args.fallar_si_omitidos and args.permitir_omitidos:
+        print("--fallar-si-omitidos y --permitir-omitidos son incompatibles.", file=sys.stderr)
+        return SALIDA_USO
     if args.json and args.csv and str(args.json) == "-" and str(args.csv) == "-":
         print("No se puede usar '-' simultáneamente en --json y --csv.", file=sys.stderr)
         return SALIDA_USO
@@ -2107,22 +2220,34 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     destino_humano = sys.stderr if salida_a_stdout else sys.stdout
     imprimir(informe, args.umbral, archivo=destino_humano)
-    if args.json:
-        escribir_json(informe, args.json, args.umbral)
-        if str(args.json) != "-":
-            print(f"Informe JSON: {args.json}", file=destino_humano)
-    if args.csv:
-        escribir_csv(informe, args.csv, args.umbral)
-        if str(args.csv) != "-":
-            print(f"Hallazgos CSV: {args.csv}", file=destino_humano)
+    try:
+        if args.json:
+            escribir_json(informe, args.json, args.umbral)
+            if str(args.json) != "-":
+                print("Informe JSON: " + _escapar_control(str(args.json)), file=destino_humano)
+        if args.csv:
+            escribir_csv(informe, args.csv, args.umbral)
+            if str(args.csv) != "-":
+                print("Hallazgos CSV: " + _escapar_control(str(args.csv)), file=destino_humano)
+    except OSError as error:
+        print(f"No pude escribir el informe: {error}", file=sys.stderr)
+        return SALIDA_FALLA
     hay = any(ORDEN[h.gravedad] >= ORDEN[args.umbral] for h in informe.hallazgos)
-    if args.fallar_si_omitidos and informe.omitidos_grandes:
-        print(
-            f"No se pudo revisar por dentro {len(informe.omitidos_grandes)} archivo(s) que superan --max-mb: "
-            f"{', '.join(informe.omitidos_grandes[:5])}",
-            file=destino_humano,
-        )
-        hay = True
+    if informe.omitidos_grandes:
+        lista = ", ".join(_escapar_control(r) for r in informe.omitidos_grandes[:5])
+        if args.permitir_omitidos:
+            print(
+                f"Aviso: {len(informe.omitidos_grandes)} archivo(s) sin revisar por dentro por superar --max-mb "
+                f"(permitido con --permitir-omitidos): {lista}",
+                file=destino_humano,
+            )
+        else:
+            print(
+                f"No se pudo revisar por dentro {len(informe.omitidos_grandes)} archivo(s) que superan --max-mb: "
+                f"{lista}. Sube --max-mb o usa --permitir-omitidos para no fallar por esto.",
+                file=destino_humano,
+            )
+            hay = True
     return SALIDA_HALLAZGOS if hay else SALIDA_LIMPIA
 
 
