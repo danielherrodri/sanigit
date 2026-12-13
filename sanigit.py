@@ -47,7 +47,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import BinaryIO, Dict, Iterator, List, Optional, Set, TextIO, Tuple, Union
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 SALIDA_LIMPIA, SALIDA_HALLAZGOS, SALIDA_USO, SALIDA_FALLA = 0, 1, 2, 3
 GRAVEDADES = ("low", "medium", "high", "critical")
 ORDEN = {nombre: posicion for posicion, nombre in enumerate(GRAVEDADES)}

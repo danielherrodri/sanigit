@@ -6,7 +6,7 @@
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](https://github.com/danielherrodri/sanigit/blob/main/pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-10B981)](https://github.com/danielherrodri/sanigit/blob/main/sanigit.py)
 [![100% Offline](https://img.shields.io/badge/runtime-100%25%20offline-0EA5E9)](#por-qué-sanigit)
-[![Version v1.0.1](https://img.shields.io/badge/release-v1.0.1-F59E0B)](https://github.com/danielherrodri/sanigit/releases/tag/v1.0.1)
+[![Version v1.0.2](https://img.shields.io/badge/release-v1.0.2-F59E0B)](https://github.com/danielherrodri/sanigit/releases/tag/v1.0.2)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6366F1)](https://github.com/danielherrodri/sanigit/blob/main/LICENSE)
 
 ---
@@ -51,17 +51,17 @@ Requisitos: **Python 3.8+** y **`git`** en el `PATH` (Linux, macOS o Windows).
 ### 1. Ejecución efímera sin instalar (`uvx`)
 
 ```bash
-uvx --from git+https://github.com/danielherrodri/sanigit@v1.0.1 sanigit .
+uvx --from git+https://github.com/danielherrodri/sanigit@v1.0.2 sanigit .
 ```
 
 ### 2. Instalación aislada como CLI global (`pipx` / `pip`)
 
 ```bash
 # Recomendado: entorno aislado con pipx
-pipx install git+https://github.com/danielherrodri/sanigit@v1.0.1
+pipx install git+https://github.com/danielherrodri/sanigit@v1.0.2
 
 # Alternativa con pip en un entorno virtual
-python3 -m pip install git+https://github.com/danielherrodri/sanigit@v1.0.1
+python3 -m pip install git+https://github.com/danielherrodri/sanigit@v1.0.2
 
 sanigit .
 ```
@@ -71,8 +71,8 @@ sanigit .
 **Linux / macOS:**
 
 ```bash
-curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.1/sanigit.py
-curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.1/SHA256SUMS.txt
+curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.2/sanigit.py
+curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.2/SHA256SUMS.txt
 grep "  sanigit.py$" SHA256SUMS.txt | sha256sum -c -
 python3 sanigit.py .
 ```
@@ -80,7 +80,7 @@ python3 sanigit.py .
 **Windows (PowerShell):**
 
 ```powershell
-$base = "https://github.com/danielherrodri/sanigit/releases/download/v1.0.1"
+$base = "https://github.com/danielherrodri/sanigit/releases/download/v1.0.2"
 irm "$base/sanigit.py" -OutFile sanigit.py
 irm "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
 
@@ -91,7 +91,7 @@ if ($actual -ne $esperado) { throw "Checksum SHA-256 inválido para sanigit.py" 
 python .\sanigit.py .
 ```
 
-> **Nota (repositorios públicos vs privados):** los comandos anteriores consumen directamente los assets públicos del Release. Si alojas un mirror o fork privado, descarga y verifica los mismos artefactos autenticándote con GitHub CLI (`gh release download v1.0.1 -R org/sanigit -p "sanigit.py" -p "SHA256SUMS.txt"`) o enviando `Authorization: Bearer $GH_TOKEN`.
+> **Nota (repositorios públicos vs privados):** los comandos anteriores consumen directamente los assets públicos del Release. Si alojas un mirror o fork privado, descarga y verifica los mismos artefactos autenticándote con GitHub CLI (`gh release download v1.0.2 -R org/sanigit -p "sanigit.py" -p "SHA256SUMS.txt"`) o enviando `Authorization: Bearer $GH_TOKEN`.
 
 ---
 
@@ -166,7 +166,7 @@ if command -v sanigit >/dev/null 2>&1; then
 elif [ -f "./sanigit.py" ]; then
   exec python3 ./sanigit.py . --staged --umbral high
 else
-  echo "sanigit no está instalado. Instálalo con: pipx install git+https://github.com/danielherrodri/sanigit@v1.0.1" >&2
+  echo "sanigit no está instalado. Instálalo con: pipx install git+https://github.com/danielherrodri/sanigit@v1.0.2" >&2
   exit 1
 fi
 ```
@@ -201,10 +201,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Descargar y verificar Sanigit v1.0.1
+      - name: Descargar y verificar Sanigit v1.0.2
         run: |
-          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.1/sanigit.py
-          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.1/SHA256SUMS.txt
+          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.2/sanigit.py
+          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.2/SHA256SUMS.txt
           grep "  sanigit.py$" SHA256SUMS.txt | sha256sum -c -
 
       - name: Ejecutar auditoría (bloquea en gravedad ALTA o CRÍTICA)
@@ -236,7 +236,7 @@ sanigit [-h] [--solo-actual] [--staged] [--umbral {low,medium,high,critical}]
 | `--excluir PATRON` | `[]` | Excluye rutas que coincidan con el patrón (`fnmatch`, repetible; `--excluir tests` excluye `tests` y `tests/*`). |
 | `--fallar-si-omitidos` | `False` | Devuelve código `1` si algún archivo quedó sin revisar por dentro por superar `--max-mb`, en lugar de pasar en silencio. |
 | `--sin-huella` | `False` | Omite la huella `SHA-256` de cada secreto en la salida (más privacidad; impide correlacionar el mismo secreto en varias ubicaciones). |
-| `--version` | — | Muestra la versión (`sanigit 1.0.1`) y termina con código `0`. |
+| `--version` | — | Muestra la versión (`sanigit 1.0.2`) y termina con código `0`. |
 | `-h`, `--help` | — | Muestra la ayuda del CLI y termina con código `0`. |
 
 ### Piping a `jq` y esquema JSON real
@@ -249,7 +249,7 @@ $ sanigit . --umbral high --json - | jq '{herramienta, resumen, primer_hallazgo:
 
 ```json
 {
-  "herramienta": "sanigit 1.0.1",
+  "herramienta": "sanigit 1.0.2",
   "resumen": {
     "critical": 2,
     "high": 0,
