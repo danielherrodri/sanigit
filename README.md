@@ -1,4 +1,4 @@
-# Vigía · `vigia-auditar`
+# Sanigit
 
 Auditoría de repositorios Git desde la consola en busca de secretos (llaves privadas, tokens de proveedores, cadenas de conexión, asignaciones y secretos expuestos en frontend) y archivos sensibles (`.env`, certificados, volcados, perfiles de navegador), tanto en el estado actual como en todo el historial.
 
@@ -15,23 +15,23 @@ Requisitos: **Python 3.8+** y **`git`** en el `PATH`.
 ### Opción A — Ejecutar sin instalar (`uvx`, Windows / Ubuntu / macOS)
 
 ```bash
-uvx --from git+https://github.com/danielherrodri/sanigit@v1.0.0 vigia-auditar .
+uvx --from git+https://github.com/danielherrodri/sanigit@v1.0.1 sanigit .
 ```
 
 ### Opción B — Instalar como comando global (`pipx` o `pip`)
 
 ```bash
 # Recomendado (aislado con pipx)
-pipx install git+https://github.com/danielherrodri/sanigit@v1.0.0
+pipx install git+https://github.com/danielherrodri/sanigit@v1.0.1
 
 # O con pip directamente
-pip install git+https://github.com/danielherrodri/sanigit@v1.0.0
+pip install git+https://github.com/danielherrodri/sanigit@v1.0.1
 ```
 
 Una vez instalado, ejecuta desde cualquier carpeta:
 
 ```bash
-vigia-auditar .
+sanigit .
 ```
 
 ### Opción C — Descarga directa de un solo archivo (GitHub Releases)
@@ -39,15 +39,15 @@ vigia-auditar .
 **Ubuntu / Linux / macOS:**
 
 ```bash
-curl -fsSLO https://github.com/danielherrodri/sanigit/releases/latest/download/vigia_auditar.py
-python3 vigia_auditar.py .
+curl -fsSLO https://github.com/danielherrodri/sanigit/releases/latest/download/sanigit.py
+python3 sanigit.py .
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-irm https://github.com/danielherrodri/sanigit/releases/latest/download/vigia_auditar.py -OutFile vigia_auditar.py
-python vigia_auditar.py .
+irm https://github.com/danielherrodri/sanigit/releases/latest/download/sanigit.py -OutFile sanigit.py
+python sanigit.py .
 ```
 
 *(Opcional: verifica la integridad descargando también `SHA256SUMS.txt` del mismo release).*
@@ -58,22 +58,22 @@ python vigia_auditar.py .
 
 ```bash
 # Auditar el repo actual (disco + HEAD + todo el historial)
-vigia-auditar .
+sanigit .
 
 # Auditar una URL remota (clon --bare temporal)
-vigia-auditar https://github.com/organizacion/repo.git
+sanigit https://github.com/organizacion/repo.git
 
 # Solo versión actual, fallando desde gravedad alta
-vigia-auditar . --solo-actual --umbral high
+sanigit . --solo-actual --umbral high
 
 # Excluir carpetas o archivos específicos
-vigia-auditar . --excluir tests --excluir "*/fixtures/*"
+sanigit . --excluir tests --excluir "*/fixtures/*"
 
 # Exportar JSON o CSV a archivo (CSV protegido contra Formula Injection)
-vigia-auditar . --json informe.json --csv hallazgos.csv
+sanigit . --json informe.json --csv hallazgos.csv
 
 # Piping limpio a stdout (el resumen humano va a stderr)
-vigia-auditar . --json - | jq '.resumen'
+sanigit . --json - | jq '.resumen'
 ```
 
 ### Códigos de salida
@@ -91,15 +91,15 @@ vigia-auditar . --json - | jq '.resumen'
 
 ```bash
 python -B -m unittest discover -s . -p "test_*.py" -v
-python vigia_auditar.py . --solo-actual
+python sanigit.py . --solo-actual
 ```
 
 ## Publicar un nuevo release
 
-1. Actualiza `VERSION` en `vigia_auditar.py` (ej. `"1.0.0"`).
+1. Actualiza `VERSION` en `sanigit.py` (ej. `"1.0.1"`).
 2. Haz commit en `main`, crea el tag con el mismo número y súbelo:
    ```bash
-   git tag -a v1.0.0 -m "Release v1.0.0"
+   git tag -a v1.0.1 -m "Release v1.0.1"
    git push origin main --follow-tags
    ```
-3. GitHub Actions ejecutará los tests en Ubuntu, Windows y macOS, compilará los paquetes (`.whl`, `.tar.gz`) y publicará el Release con `vigia_auditar.py`, los paquetes y `SHA256SUMS.txt`.
+3. GitHub Actions ejecutará los tests en Ubuntu, Windows y macOS, compilará los paquetes (`.whl`, `.tar.gz`) y publicará el Release con `sanigit.py`, los paquetes y `SHA256SUMS.txt`.

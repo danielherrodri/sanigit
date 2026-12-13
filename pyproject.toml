@@ -3,7 +3,7 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "vigia-auditar"
+name = "sanigit"
 dynamic = ["version"]
 description = "Auditoría local de repositorios Git en busca de secretos y archivos sensibles sin dependencias externas."
 readme = "README.md"
@@ -31,10 +31,10 @@ Repository = "https://github.com/danielherrodri/sanigit"
 Issues = "https://github.com/danielherrodri/sanigit/issues"
 
 [project.scripts]
-vigia-auditar = "vigia_auditar:main"
+sanigit = "sanigit:main"
 
 [tool.setuptools]
-py-modules = ["vigia_auditar"]
+py-modules = ["sanigit"]
 
 [tool.setuptools.dynamic]
-version = { attr = "vigia_auditar.VERSION" }
+version = { attr = "sanigit.VERSION" }

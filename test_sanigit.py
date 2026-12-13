@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Suite de pruebas automatizadas para vigia_auditar.py.
+"""Suite de pruebas automatizadas para sanigit.py.
 
 Usa exclusivamente la librería estándar de Python y repositorios Git temporales reales.
 Todos los secretos sintéticos se construyen en tiempo de ejecución por concatenación para
@@ -21,7 +21,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-import vigia_auditar as va
+import sanigit as va
 
 
 def _ejecutar_git(repo: Path, *args: str, env_extra: dict[str, str] | None = None) -> str:
@@ -479,7 +479,7 @@ class TestCliYRenamesH07(unittest.TestCase):
             self.assertEqual(codigo, va.SALIDA_LIMPIA)
             datos = json.loads(buf_out.getvalue())
             self.assertEqual(datos["hallazgos"], [])
-            self.assertIn("Vigía · auditoría de", buf_err.getvalue())
+            self.assertIn("Sanigit · auditoría de", buf_err.getvalue())
 
             # Sin exclusión detecta y --csv - escribe CSV limpio en stdout y texto en stderr
             buf_out2 = io.StringIO()
@@ -490,7 +490,7 @@ class TestCliYRenamesH07(unittest.TestCase):
             filas = list(csv.DictReader(io.StringIO(buf_out2.getvalue())))
             self.assertEqual(len(filas), 1)
             self.assertEqual(filas[0]["archivo"], "tests/fixtures/fake.py")
-            self.assertIn("Vigía · auditoría de", buf_err2.getvalue())
+            self.assertIn("Sanigit · auditoría de", buf_err2.getvalue())
 
             # Exclusión de archivo exacto no excluye prefijos hermanos
             patrones = va._normalizar_exclusiones(["src/app.py"])

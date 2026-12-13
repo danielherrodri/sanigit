@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""Vigía · auditoría de un repositorio desde la consola.
+r"""Sanigit · auditoría de un repositorio desde la consola.
 
 Revisa un repositorio de git (una carpeta local o una URL) y busca:
 
@@ -16,11 +16,11 @@ Solo usa Python estándar (3.8 o más) y el comando ``git``. Funciona en Windows
 No envía nada a internet: la única conexión es el ``git clone`` cuando le das una URL.
 
 Ejemplos:
-    python vigia_auditar.py C:\ruta\a\mi-repo
-    python vigia_auditar.py https://github.com/organizacion/repo.git --json informe.json
-    python vigia_auditar.py . --solo-actual --umbral high
-    python vigia_auditar.py carpeta --csv hallazgos.csv
-    python vigia_auditar.py . --excluir "tests/*" --excluir "*/fixtures/*"
+    python sanigit.py C:\ruta\a\mi-repo
+    python sanigit.py https://github.com/organizacion/repo.git --json informe.json
+    python sanigit.py . --solo-actual --umbral high
+    python sanigit.py carpeta --csv hallazgos.csv
+    python sanigit.py . --excluir "tests/*" --excluir "*/fixtures/*"
 
 Códigos de salida: 0 sin hallazgos desde el umbral, 1 con hallazgos, 2 error de uso, 3 falla de git.
 """
@@ -47,7 +47,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import BinaryIO, Dict, Iterator, List, Optional, Set, TextIO, Tuple, Union
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 SALIDA_LIMPIA, SALIDA_HALLAZGOS, SALIDA_USO, SALIDA_FALLA = 0, 1, 2, 3
 GRAVEDADES = ("low", "medium", "high", "critical")
 ORDEN = {nombre: posicion for posicion, nombre in enumerate(GRAVEDADES)}
@@ -56,7 +56,7 @@ MAX_MB_POR_DEFECTO = 5
 CARPETAS_OMITIDAS = {".git", "node_modules", ".venv", "venv", "dist", "build", ".tox", ".mypy_cache"}
 
 # ---------------------------------------------------------------------------
-# Reglas de contenido (las mismas de Vigía: backend/app/adapters/content_rules.py y git_engine.py)
+# Reglas de contenido (Sanigit)
 # ---------------------------------------------------------------------------
 
 GENERICA = "generic_secret_assignment"
@@ -501,7 +501,7 @@ def escanear_contenido(datos: bytes, ruta: str = "") -> List[Dict]:
 
 
 # ---------------------------------------------------------------------------
-# Reglas de ruta (las mismas de Vigía: backend/app/adapters/path_rules.py)
+# Reglas de ruta (Sanigit)
 # ---------------------------------------------------------------------------
 
 SUFIJOS_CODIGO = (
@@ -806,7 +806,7 @@ class Informe:
 
     def como_dict(self) -> Dict:
         return {
-            "herramienta": "vigia-auditar " + VERSION,
+            "herramienta": "sanigit " + VERSION,
             "objetivo": self.objetivo,
             "generado": self.generado,
             "resumen": self.conteo(),
@@ -1687,7 +1687,7 @@ def auditar(
     patrones_excluir = _normalizar_exclusiones(excluir)
 
     if es_url(objetivo):
-        temporal = Path(tempfile.mkdtemp(prefix="vigia-"))
+        temporal = Path(tempfile.mkdtemp(prefix="sanigit-"))
         try:
             repo = clonar(objetivo, temporal / "repo.git")
             rutas_act, blobs_act = auditar_head(repo, informe, max_bytes, patrones_excluir)
@@ -1787,7 +1787,7 @@ def imprimir(informe: Informe, umbral: str, limite: int = 200, *, archivo: Optio
     salida = archivo if archivo is not None else sys.stdout
     conteo = informe.conteo()
     print(file=salida)
-    print("Vigía · auditoría de " + informe.objetivo, file=salida)
+    print("Sanigit · auditoría de " + informe.objetivo, file=salida)
     print(
         f"Archivos actuales revisados: {informe.archivos_revisados} · "
         f"versiones antiguas revisadas: {informe.versiones_historial}",
@@ -1893,7 +1893,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if hasattr(flujo, "reconfigure"):
             flujo.reconfigure(errors="replace")
     parser = argparse.ArgumentParser(
-        prog="vigia_auditar",
+        prog="sanigit",
         description="Audita un repositorio de git (carpeta local o URL) en busca de secretos y archivos sensibles, "
         "en la versión actual y en todo el historial. Nunca muestra el valor de un secreto.",
     )
@@ -1922,7 +1922,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         metavar="PATRON",
         help="Ignora hallazgos en rutas que cumplan el patrón, por ejemplo 'tests/*'. Se puede repetir.",
     )
-    parser.add_argument("--version", action="version", version="vigia_auditar " + VERSION)
+    parser.add_argument("--version", action="version", version="sanigit " + VERSION)
     try:
         args = parser.parse_args(argv)
     except SystemExit as salida:

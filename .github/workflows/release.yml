@@ -48,7 +48,7 @@ jobs:
         run: python -B -m unittest discover -s . -p "test_*.py" -v
 
       - name: Auto-auditoría del repositorio
-        run: python vigia_auditar.py . --solo-actual
+        run: python sanigit.py . --solo-actual
 
   release:
     name: Construir y publicar Release
@@ -75,13 +75,13 @@ jobs:
         run: |
           python - <<'PY'
           import os
-          import vigia_auditar
+          import sanigit
 
-          esperado = "v" + vigia_auditar.VERSION
+          esperado = "v" + sanigit.VERSION
           actual = os.environ["TAG_NAME"]
           if actual != esperado:
               raise SystemExit(
-                  f"El tag ({actual}) no coincide con vigia_auditar.VERSION ({esperado})."
+                  f"El tag ({actual}) no coincide con sanigit.VERSION ({esperado})."
               )
           print(f"Versión verificada: {actual}")
           PY
@@ -95,12 +95,12 @@ jobs:
         run: |
           python -m venv /tmp/smoke-venv
           /tmp/smoke-venv/bin/pip install dist/*.whl
-          /tmp/smoke-venv/bin/vigia-auditar --version
-          /tmp/smoke-venv/bin/vigia-auditar . --solo-actual
+          /tmp/smoke-venv/bin/sanigit --version
+          /tmp/smoke-venv/bin/sanigit . --solo-actual
 
       - name: Preparar assets y SHA256SUMS.txt
         run: |
-          cp vigia_auditar.py dist/vigia_auditar.py
+          cp sanigit.py dist/sanigit.py
           python - <<'PY'
           import hashlib
           from pathlib import Path
@@ -120,7 +120,7 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/vigia_auditar.py
+            dist/sanigit.py
             dist/*.whl
             dist/*.tar.gz
             dist/SHA256SUMS.txt
