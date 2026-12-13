@@ -891,6 +891,247 @@ class TestSalidasConRutaInvalidaB1(unittest.TestCase):
                     self.assertIn("No pude escribir el informe", err.getvalue())
 
 
+class TestIntegridadAuditoria(unittest.TestCase):
+    def setUp(self) -> None:
+        temporal = tempfile.TemporaryDirectory()
+        self.addCleanup(temporal.cleanup)
+        self.repo = _init_repo(Path(temporal.name) / "repo")
+
+    def ejecutar(self, *args: str) -> int:
+        self.salida = io.StringIO()
+        self.errores = io.StringIO()
+        with redirect_stdout(self.salida), redirect_stderr(self.errores):
+            return va.main([str(self.repo), *args])
+
+    def test_exportar_no_reemplaza_codigo_ni_informes(self) -> None:
+        fuente = self.repo / "app.py"
+        original = b"print('hola')\r\n"
+        for opcion in ("--json", "--csv"):
+            with self.subTest(opcion=opcion):
+                fuente.write_bytes(original)
+                self.assertEqual(self.ejecutar(opcion, str(fuente)), va.SALIDA_FALLA)
+                self.assertEqual(fuente.read_bytes(), original)
+        informe = va.Informe(objetivo="prueba", generado="hoy")
+        for exportar in (va.escribir_csv, va.escribir_json):
+            with self.assertRaises(FileExistsError):
+                exportar(informe, fuente)
+            self.assertEqual(fuente.read_bytes(), original)
+
+    def test_destinos_incompatibles_no_dejan_exportaciones_parciales(self) -> None:
+        destino = self.repo / "informe"
+        self.assertEqual(self.ejecutar("--json", str(destino), "--csv", str(destino)), va.SALIDA_USO)
+        self.assertFalse(destino.exists())
+        indice = self.repo / ".git" / "index"
+        self.assertEqual(self.ejecutar("--json", str(destino), "--csv", str(indice)), va.SALIDA_FALLA)
+        self.assertFalse(destino.exists())
+        self.assertFalse(indice.exists())
+
+    def test_auditar_con_cambios_locales_preserva_disco_indice_y_head(self) -> None:
+        fuente = self.repo / "app.py"
+        fuente.write_bytes(b"print(1)\n")
+        _ejecutar_git(self.repo, "add", ".")
+        _ejecutar_git(self.repo, "commit", "-m", "base")
+        fuente.write_text("# " + _crear_token_github(), encoding="utf-8")
+        _ejecutar_git(self.repo, "add", ".")
+        fuente.write_bytes(b"print(2)\n")
+        (self.repo / "nuevo.py").write_bytes(b"print(3)\n")
+
+        def instantanea():
+            return {p: p.read_bytes() for p in self.repo.rglob("*") if p.is_file()}
+
+        antes = instantanea()
+        for args, esperado in [((), 0), (("--solo-actual",), 0), (("--staged",), 1)]:
+            with self.subTest(args=args):
+                self.assertEqual(self.ejecutar(*args, "--json", "-"), esperado)
+                self.assertEqual(len(json.loads(self.salida.getvalue())["hallazgos"]), esperado)
+                self.assertEqual(instantanea(), antes)
+
+    def test_indice_ilegible_no_es_resultado_limpio(self) -> None:
+        (self.repo / ".git" / "index").write_bytes(b"indice incompleto")
+        self.assertEqual(self.ejecutar("--staged", "--json", "-"), va.SALIDA_FALLA)
+        self.assertEqual(self.salida.getvalue(), "")
+
+    def test_indice_ajeno_se_rechaza_y_limites_invalidos_son_error_de_uso(self) -> None:
+        otro = self.repo.parent / "index.lock"
+        otro.write_bytes(b"prueba")
+        with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(otro)}):
+            self.assertEqual(self.ejecutar("--staged"), va.SALIDA_FALLA)
+            self.assertIn("no pertenece", self.errores.getvalue())
+        for limite in ("inf", "nan", "1e308", "0"):
+            with self.subTest(limite=limite):
+                self.assertEqual(self.ejecutar("--max-mb", limite), va.SALIDA_USO)
+
+    def test_hook_lee_el_indice_temporal_del_commit(self) -> None:
+        fuente = self.repo / "demo.py"
+        fuente.write_bytes(b"print(42)\n")
+        _ejecutar_git(self.repo, "add", ".")
+        _ejecutar_git(self.repo, "commit", "-m", "base")
+        inicial = _ejecutar_git(self.repo, "rev-parse", "HEAD")
+        _ejecutar_git(self.repo, "config", "core.hooksPath", ".git/hooks")
+        hook = self.repo / ".git" / "hooks" / "pre-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_bytes(b'#!/bin/sh\nexec "$PYTHON_TEST" -B "$SANIGIT_TEST" . --staged --sin-huella\n')
+        hook.chmod(0o755)
+        entorno = {
+            "PYTHON_TEST": Path(sys.executable).as_posix(),
+            "SANIGIT_TEST": Path(va.__file__).resolve().as_posix(),
+        }
+        fuente.write_text("# " + _crear_token_github(), encoding="utf-8")
+        original = fuente.read_bytes()
+        for opciones in (("-a",), ("--only", fuente.name)):
+            with self.subTest(opciones=opciones):
+                with self.assertRaises(subprocess.CalledProcessError) as fallo:
+                    _ejecutar_git(self.repo, "commit", "-m", "prueba", *opciones, env_extra=entorno)
+                self.assertIn("demo.py", fallo.exception.stderr)
+                self.assertEqual(inicial, _ejecutar_git(self.repo, "rev-parse", "HEAD"))
+                self.assertEqual(fuente.read_bytes(), original)
+        fuente.write_bytes(b"print(43)\n")
+        _ejecutar_git(self.repo, "commit", "-am", "limpio", env_extra=entorno)
+        self.assertNotEqual(inicial, _ejecutar_git(self.repo, "rev-parse", "HEAD"))
+
+    def test_objeto_ausente_no_es_resultado_limpio(self) -> None:
+        ausente = "1" * len(_ejecutar_git(self.repo, "hash-object", ".git/HEAD"))
+        _ejecutar_git(self.repo, "update-index", "--add", "--cacheinfo", "100644", ausente, "app.py")
+        self.assertEqual(self.ejecutar("--staged"), va.SALIDA_FALLA)
+        with self.assertRaises(va.FallaGit):
+            list(va._leer_blobs(self.repo, [ausente]))
+
+    def test_staged_respeta_limite_antes_de_leer_el_blob(self) -> None:
+        (self.repo / "grande.txt").write_bytes(b"a" * 1024)
+        _ejecutar_git(self.repo, "add", ".")
+        with mock.patch.object(va, "_git", wraps=va._git) as git, mock.patch.object(
+            va, "_leer_blobs", wraps=va._leer_blobs
+        ) as leer:
+            self.assertEqual(self.ejecutar("--staged", "--max-mb", "0.0001"), va.SALIDA_HALLAZGOS)
+        self.assertFalse(any(c.args[1] == "show" for c in git.call_args_list))
+        self.assertFalse(any(c.args[1] for c in leer.call_args_list))
+        self.assertIn("grande.txt (staged)", self.salida.getvalue())
+
+    def test_error_de_lectura_no_es_resultado_limpio(self) -> None:
+        (self.repo / "app.py").write_bytes(b"print(1)\n")
+        with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("sin acceso")):
+            self.assertEqual(self.ejecutar("--permitir-omitidos"), va.SALIDA_FALLA)
+        self.assertNotIn("Sin hallazgos", self.salida.getvalue())
+
+    def test_sin_huella_conserva_aviso_de_version_solo_en_head(self) -> None:
+        fuente = self.repo / "app.py"
+        fuente.write_text("# " + _crear_token_github(), encoding="utf-8")
+        _ejecutar_git(self.repo, "add", ".")
+        _ejecutar_git(self.repo, "commit", "-m", "base")
+        fuente.write_bytes(b"print(2)\n")
+        self.assertEqual(self.ejecutar("--solo-actual", "--sin-huella"), va.SALIDA_HALLAZGOS)
+        self.assertIn("modificado o borrado en disco", self.salida.getvalue())
+        self.assertNotIn("· huella", self.salida.getvalue())
+
+    def test_historial_evalua_el_mismo_contenido_segun_su_ruta_original(self) -> None:
+        valor = _unir("aB9cD8eF", "gH7iJ6kL", "mN5oP4qR")
+        (self.repo / "base.yml").write_text("db.password: " + valor + "\n", encoding="utf-8")
+        _ejecutar_git(self.repo, "add", ".")
+        _ejecutar_git(self.repo, "commit", "-m", "configuracion")
+        inicial = _ejecutar_git(self.repo, "rev-parse", "HEAD")
+        _ejecutar_git(self.repo, "mv", "base.yml", "base.txt")
+        _ejecutar_git(self.repo, "commit", "-m", "renombrar")
+        self.assertEqual(self.ejecutar("--solo-actual"), va.SALIDA_LIMPIA)
+        informe = va.auditar(str(self.repo))
+        self.assertEqual([(h.archivo, h.commit) for h in informe.hallazgos], [("base.yml", inicial)])
+
+    def test_copia_local_no_oculta_exposicion_del_historial(self) -> None:
+        archivo = self.repo / "demo.py"
+        datos = "# " + _crear_token_github()
+        archivo.write_text(datos, encoding="utf-8")
+        _ejecutar_git(self.repo, "add", ".")
+        _ejecutar_git(self.repo, "commit", "-m", "base")
+        archivo.write_bytes(b"print(1)\n")
+        _ejecutar_git(self.repo, "commit", "-am", "limpiar")
+        archivo.write_text(datos, encoding="utf-8")
+        self.assertEqual(self.ejecutar(), va.SALIDA_HALLAZGOS)
+        self.assertIn("en disco (sin commit)", self.salida.getvalue())
+        self.assertIn("historial (commit", self.salida.getvalue())
+        self.assertIn("rótalo", self.salida.getvalue())
+
+    def test_presentacion_no_se_confunde_con_llave_en_bare_head_o_historial(self) -> None:
+        (self.repo / "diapositivas.key").write_bytes(b"PK\x03\x04" + b"\0" * 64)
+        _ejecutar_git(self.repo, "add", ".")
+        _ejecutar_git(self.repo, "commit", "-m", "presentacion")
+        bare = _crear_repo_bare(self.repo, self.repo.parent / "bare.git")
+        self.assertEqual(va.auditar(str(bare)).hallazgos, [])
+        (self.repo / "diapositivas.key").unlink()
+        self.assertEqual(va.auditar(str(self.repo)).hallazgos, [])
+        _ejecutar_git(self.repo, "commit", "-am", "retirar")
+        self.assertEqual(va.auditar(str(self.repo)).hallazgos, [])
+
+    def test_presentacion_actual_no_oculta_key_anterior_grande(self) -> None:
+        archivo = self.repo / "demo.key"
+        archivo.write_bytes(b"x" * 512)
+        _ejecutar_git(self.repo, "add", ".")
+        _ejecutar_git(self.repo, "commit", "-m", "base")
+        archivo.write_bytes(b"PK\x03\x04" + b"\0" * 64)
+        _ejecutar_git(self.repo, "commit", "-am", "presentacion")
+        informe = va.auditar(str(self.repo), max_mb=0.0001)
+        self.assertEqual([(h.archivo, h.lugar) for h in informe.hallazgos], [("demo.key", "historial")])
+
+    def test_ruta_recreada_en_disco_conserva_historial(self) -> None:
+        archivo = self.repo / ".env"
+        archivo.touch()
+        _ejecutar_git(self.repo, "add", "-f", ".env")
+        _ejecutar_git(self.repo, "commit", "-m", "base")
+        archivo.unlink()
+        _ejecutar_git(self.repo, "commit", "-am", "retirar")
+        archivo.touch()
+        self.assertEqual({h.lugar for h in va.auditar(str(self.repo)).hallazgos}, {"actual", "historial"})
+
+    def test_staged_lee_cambios_de_tipo_y_nombres_con_espacios(self) -> None:
+        fuente = self.repo / "mi archivo.py"
+        fuente.write_text("otro.py", encoding="utf-8")
+        oid = _ejecutar_git(self.repo, "hash-object", "-w", fuente.name)
+        _ejecutar_git(self.repo, "update-index", "--add", "--cacheinfo", "120000", oid, fuente.name)
+        _ejecutar_git(self.repo, "commit", "-m", "enlace")
+        fuente.write_text("# " + _crear_token_github(), encoding="utf-8")
+        oid = _ejecutar_git(self.repo, "hash-object", "-w", fuente.name)
+        _ejecutar_git(self.repo, "update-index", "--cacheinfo", "100644", oid, fuente.name)
+        self.assertEqual(self.ejecutar("--staged"), va.SALIDA_HALLAZGOS)
+        self.assertIn(fuente.name, self.salida.getvalue())
+
+    def test_sin_huella_distingue_dos_valores_en_la_misma_linea(self) -> None:
+        fuente = self.repo / "demo.py"
+        primero = _crear_token_github()
+        segundo = _crear_token_github("bC2dE3fG4")
+        fuente.write_text("# " + primero + " " + segundo, encoding="utf-8")
+        _ejecutar_git(self.repo, "add", ".")
+        _ejecutar_git(self.repo, "commit", "-m", "base")
+        fuente.write_text("# " + primero, encoding="utf-8")
+        self.assertEqual(self.ejecutar("--sin-huella"), va.SALIDA_HALLAZGOS)
+        self.assertEqual(self.salida.getvalue().count("confirmado en HEAD"), 2)
+        self.assertEqual(self.salida.getvalue().count("modificado o borrado en disco"), 1)
+
+    def test_gitignore_grande_no_se_vuelve_a_leer(self) -> None:
+        (self.repo / ".gitignore").write_text(".env\n" * 100, encoding="utf-8")
+        _ejecutar_git(self.repo, "add", ".")
+        _ejecutar_git(self.repo, "commit", "-m", "base")
+        bare = _crear_repo_bare(self.repo, self.repo.parent / "bare.git")
+        for repo in (self.repo, bare):
+            with self.subTest(repo=repo), mock.patch.object(Path, "read_text") as leer, mock.patch.object(
+                va, "_leer_blobs", wraps=va._leer_blobs
+            ) as blobs:
+                informe = va.auditar(str(repo), max_mb=0.0001)
+                self.assertIn(".gitignore", informe.omitidos_grandes)
+                leer.assert_not_called()
+                self.assertFalse(any(c.args[1] for c in blobs.call_args_list))
+
+    def test_cli_real_exporta_sin_modificar_el_programa(self) -> None:
+        programa = self.repo / "demo.py"
+        programa.write_text("print(7 * 6)\n", encoding="utf-8")
+        json_path = self.repo.parent / "resultado.json"
+        csv_path = self.repo.parent / "resultado.csv"
+        comando = [sys.executable, "-B", va.__file__, str(self.repo), "--json", str(json_path), "--csv", str(csv_path)]
+        for esperado in (0, 3):
+            resultado = subprocess.run(comando, capture_output=True, check=False)
+            self.assertEqual(resultado.returncode, esperado, resultado.stderr)
+            self.assertEqual(json.loads(json_path.read_text(encoding="utf-8"))["hallazgos"], [])
+            self.assertTrue(csv_path.read_text(encoding="utf-8-sig").startswith("gravedad,"))
+            self.assertEqual(subprocess.check_output([sys.executable, "-B", str(programa)]).strip(), b"42")
+
+
 class TestBordesMenores(unittest.TestCase):
     def test_ocultar_url_con_barra_en_contrasena(self) -> None:
         self.assertEqual(va.ocultar_credenciales_url("https://user:pa/ss@host/repo"), "https://***@host/repo")
@@ -1136,6 +1377,26 @@ class TestIgnoreEnLineaYBaseline(unittest.TestCase):
             self.assertEqual(codigo, va.SALIDA_HALLAZGOS)
             archivos = {h["archivo"] for h in json.loads(buf_out.getvalue())["hallazgos"]}
             self.assertEqual(archivos, {"b.py"})
+
+    def test_baseline_no_sobrescribe_un_archivo_existente(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raiz = Path(tmp)
+            destino = raiz / "fuente.py"
+            contenido = b"print(42)\n"
+            destino.write_bytes(contenido)
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                codigo = va.main([str(raiz), "--escribir-baseline", str(destino)])
+            self.assertEqual(codigo, va.SALIDA_FALLA)
+            self.assertEqual(destino.read_bytes(), contenido)
+
+    def test_baseline_y_json_no_comparten_destino(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raiz = Path(tmp)
+            destino = raiz / "informe.json"
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                codigo = va.main([str(raiz), "--json", str(destino), "--escribir-baseline", str(destino)])
+            self.assertEqual(codigo, va.SALIDA_USO)
+            self.assertFalse(destino.exists())
 
     def test_baseline_invalido_devuelve_uso(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
