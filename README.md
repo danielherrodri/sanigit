@@ -38,7 +38,7 @@ rótalo (cámbialo en el proveedor) aunque ya lo hayas quitado de tus archivos l
   1. **Árbol de trabajo en disco** (incluyendo archivos sin seguimiento no ignorados por `.gitignore`).
   2. **`HEAD` confirmado** (distingue secretos sin commit de secretos ya confirmados en `HEAD`, incluso si fueron modificados o borrados localmente sin hacer commit).
   3. **Historial completo de Git** (`--all` en streaming vía `git rev-list` + `git cat-file --batch`), atribuyendo cada hallazgo al primer commit y ruta original donde apareció, tanto en repositorios SHA-1 como SHA-256.
-- **Diseño *Zero-Leak* por defecto:** jamás almacena, imprime ni exporta el valor en claro de un secreto. Solo reporta ubicación (`archivo`, `linea`, `commit`, `autor`, `fecha`) y una `huella` `SHA-256` truncada a 12 caracteres hexadecimales para correlacionar el mismo secreto repetido entre archivos o commits. Redacta además credenciales embebidas en URLs (`https://***@host`).
+- **Diseño *Zero-Leak* por defecto:** jamás almacena, imprime ni exporta el valor en claro de un secreto. Solo reporta ubicación (`archivo`, `linea`, `commit`, `autor`, `fecha`) y una `huella` `SHA-256` truncada a 12 caracteres hexadecimales para correlacionar el mismo secreto repetido entre archivos o commits. La `huella` es un identificador de correlación, no una frontera de secreto: para secretos de baja entropía o máxima privacidad, usa `--sin-huella`. Redacta además credenciales embebidas en URLs (`https://***@host`).
 - **Subprocesos Git endurecidos y sin *deadlocks*:** desactiva hooks (`core.hooksPath`), `fsmonitor`, `sshCommand`, reemplazos de objetos (`--no-replace-objects`), prompts interactivos y red (`protocol.allow=never` en local; `protocol.ext.allow=never` al clonar URLs), drenando `stderr` en hilos dedicados para evitar bloqueos de tuberías en repositorios de gran volumen.
 - **Piping limpio (`stdout`/`stderr`) y CSV seguro para Excel:** cuando exportas con `--json -` o `--csv -`, la carga estructurada va a `stdout` y el resumen humano pasa automáticamente a `stderr` para no romper tuberías (`| jq`). La exportación CSV neutraliza *CSV Formula Injection* anteponiendo `'` a celdas que comiencen con `=`, `+`, `-`, `@`, `\t` o `\r`.
 
@@ -155,16 +155,16 @@ Se evalúan incluso cuando un archivo supera `--max-mb`, evitando que volcados o
 
 ### Hook local `.git/hooks/pre-commit`
 
-Guarda este script en `.git/hooks/pre-commit` y dale permisos de ejecución (`chmod +x .git/hooks/pre-commit`) para bloquear commits locales con hallazgos de gravedad `ALTA` o `CRÍTICA` en el estado actual:
+Guarda este script en `.git/hooks/pre-commit` y dale permisos de ejecución (`chmod +x .git/hooks/pre-commit`) para bloquear commits locales con hallazgos de gravedad `ALTA` o `CRÍTICA` en lo que estás por commitear (índice / staged). El modo `--staged` detecta un secreto que hayas agregado con `git add` aunque después lo hayas borrado o limpiado del disco:
 
 ```sh
 #!/usr/bin/env sh
 set -eu
 
 if command -v sanigit >/dev/null 2>&1; then
-  exec sanigit . --solo-actual --umbral high
+  exec sanigit . --staged --umbral high
 elif [ -f "./sanigit.py" ]; then
-  exec python3 ./sanigit.py . --solo-actual --umbral high
+  exec python3 ./sanigit.py . --staged --umbral high
 else
   echo "sanigit no está instalado. Instálalo con: pipx install git+https://github.com/danielherrodri/sanigit@v1.0.1" >&2
   exit 1
@@ -218,9 +218,9 @@ jobs:
 ### Argumentos del CLI
 
 ```text
-sanigit [-h] [--solo-actual] [--umbral {low,medium,high,critical}]
+sanigit [-h] [--solo-actual] [--staged] [--umbral {low,medium,high,critical}]
         [--json JSON] [--csv CSV] [--max-mb MAX_MB] [--excluir PATRON]
-        [--version]
+        [--fallar-si-omitidos] [--sin-huella] [--version]
         objetivo
 ```
 
@@ -228,11 +228,14 @@ sanigit [-h] [--solo-actual] [--umbral {low,medium,high,critical}]
 | --- | :---: | --- |
 | `objetivo` | *(obligatorio)* | Carpeta local (`.`, `/ruta/repo`, `C:\ruta\repo`) o URL de Git (`https://`, `ssh://`, `git@host:org/repo.git`, `file://`). Las URLs se auditan en un clon `--bare` temporal que se elimina al terminar. |
 | `--solo-actual` | `False` | Omite el escaneo del historial de commits y revisa solo la versión actual (disco + `HEAD`). |
+| `--staged` | `False` | Audita solo el contenido del índice (`git add`), pensado para hooks `pre-commit`: detecta secretos staged aunque ya hayan sido borrados del disco. Requiere un repositorio git con índice. |
 | `--umbral` | `low` | Gravedad mínima (`low`, `medium`, `high`, `critical`) que se imprime, se exporta y activa el código de salida `1`. |
 | `--json RUTA` | — | Escribe el informe filtrado por `--umbral` en JSON UTF-8. Si `RUTA` es `-`, escribe el JSON en `stdout` y envía el reporte humano a `stderr`. |
 | `--csv RUTA` | — | Escribe los hallazgos filtrados por `--umbral` en CSV (`utf-8-sig` en disco para compatibilidad con Excel, sanitizado contra *Formula Injection*). Si `RUTA` es `-`, escribe en `stdout` y redirige el texto humano a `stderr`. |
 | `--max-mb FLOAT` | `5` | Tamaño máximo en MB para inspeccionar el contenido de un archivo o blob (`> 0`). Los archivos mayores se registran en `omitidos_por_tamano` pero siguen evaluándose por nombre/ruta. |
 | `--excluir PATRON` | `[]` | Excluye rutas que coincidan con el patrón (`fnmatch`, repetible; `--excluir tests` excluye `tests` y `tests/*`). |
+| `--fallar-si-omitidos` | `False` | Devuelve código `1` si algún archivo quedó sin revisar por dentro por superar `--max-mb`, en lugar de pasar en silencio. |
+| `--sin-huella` | `False` | Omite la huella `SHA-256` de cada secreto en la salida (más privacidad; impide correlacionar el mismo secreto en varias ubicaciones). |
 | `--version` | — | Muestra la versión (`sanigit 1.0.1`) y termina con código `0`. |
 | `-h`, `--help` | — | Muestra la ayuda del CLI y termina con código `0`. |
 
@@ -299,7 +302,7 @@ python3 -B sanigit.py . --solo-actual
 
 ### Publicar una nueva versión
 
-1. Actualiza la constante `VERSION` en `sanigit.py` (el paquete lee `sanigit.VERSION` dinámicamente desde `pyproject.toml`).
+1. Actualiza la única fuente de verdad: la constante `VERSION` en `sanigit.py` (`pyproject.toml` la lee de ahí vía `dynamic = ["version"]`, `attr = "sanigit.VERSION"`).
 2. Confirma los cambios en `main`, crea un tag anotado `v<VERSION>` coincidente y empújalo:
    ```bash
    git tag -a v1.0.2 -m "Release v1.0.2"
