@@ -103,20 +103,34 @@ ESQUEMA_BD = (
 ARTIFACTORY = rb"""https://(?=[^\s"'<>]+@[^\s"'<>?#]*artifactory)"""
 VALOR_ASIGNACION = rb'(?:"(?P<dq>[^"\s\r\n]{8,})"|\'(?P<sq>[^\'\s\r\n]{8,})\'|(?P<uq>[^\s"\'#()\[\]<>]{8,}))'
 VALOR_QUOTED = rb'(?:"(?P<dq>[^"\s\r\n]{8,})"|\'(?P<sq>[^\'\s\r\n]{8,})\')'
+# El rechazo de claves que terminan en sufijo no secreto (PASSWORD_ERROR, API_KEY_TIMEOUT…)
+# se hace en Python tras el match, no en un lookahead, para evitar backtracking cuadrático (ReDoS).
 CLAVE_QUOTED = (
     rb'(?:'
-    rb'"(?![^"\r\n]*[_.-]' + SUFIJOS_NO_SECRETO + rb'")[\w.-]{0,40}?'
+    rb'"(?P<kdq>[\w.-]{0,40}?'
     + PALABRAS.replace(b"_?", b"[_-]?")
-    + rb'[\w.-]{0,40}"'
+    + rb'[\w.-]{0,40})"'
     rb"|"
-    rb"'(?![^'\r\n]*[_.-]" + SUFIJOS_NO_SECRETO + rb"')[\w.-]{0,40}?"
+    rb"'(?P<ksq>[\w.-]{0,40}?"
     + PALABRAS.replace(b"_?", b"[_-]?")
-    + rb"[\w.-]{0,40}'"
+    + rb"[\w.-]{0,40})'"
     rb"|"
-    rb"(?<![A-Za-z0-9_\"'])(?![\w.-]*[_.-]" + SUFIJOS_NO_SECRETO + rb"[ \t]*[:=])"
-    rb"[\w.-]{0,40}?" + PALABRAS.replace(b"_?", b"[_-]?") + rb"[\w.-]{0,40}"
+    rb"(?<![A-Za-z0-9_\"'])(?P<kb>"
+    + PALABRAS.replace(b"_?", b"[_-]?")
+    + rb"[\w.-]{0,60})"
     rb")"
 )
+CLAVE_SUFIJO_NO_SECRETO = re.compile(rb"[_.-]" + SUFIJOS_NO_SECRETO + rb"$", re.IGNORECASE)
+
+
+def _clave_con_sufijo_no_secreto(coincidencia: re.Match[bytes]) -> bool:
+    """True si la clave capturada por CLAVE_QUOTED termina en [_.-]SUFIJOS_NO_SECRETO."""
+    grupos = coincidencia.groupdict()
+    for nombre in ("kdq", "ksq", "kb"):
+        clave = grupos.get(nombre)
+        if clave is not None:
+            return bool(CLAVE_SUFIJO_NO_SECRETO.search(clave))
+    return False
 
 
 @dataclass(frozen=True)
@@ -447,6 +461,24 @@ def es_config(ruta: str) -> bool:
     return nombre.endswith(SUFIJOS_CONFIG) or nombre.startswith(".env")
 
 
+def _normalizar_unicode(datos: bytes) -> bytes:
+    """Convierte texto Unicode (BOM UTF-8/UTF-16 o UTF-16 sin BOM) a UTF-8 para no perder
+    secretos en archivos guardados con otra codificación. Devuelve los bytes sin cambios
+    si no detecta Unicode con NULs."""
+    if datos.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return datos.decode("utf-16", errors="replace").encode("utf-8", "replace")
+    if datos.startswith(b"\xef\xbb\xbf"):
+        return datos[3:]
+    # UTF-16 sin BOM: en texto ASCII los bytes impares (LE) o pares (BE) son NUL.
+    muestra = datos[:1024]
+    if len(muestra) >= 4 and b"\x00" in muestra:
+        if all(muestra[i] == 0 for i in range(1, len(muestra), 2)):
+            return datos.decode("utf-16-le", errors="replace").encode("utf-8", "replace")
+        if all(muestra[i] == 0 for i in range(0, len(muestra), 2)):
+            return datos.decode("utf-16-be", errors="replace").encode("utf-8", "replace")
+    return datos
+
+
 def es_binario(datos: bytes) -> bool:
     return b"\0" in datos[:8000]
 
@@ -458,6 +490,7 @@ def huella(valor: bytes) -> str:
 
 def escanear_contenido(datos: bytes, ruta: str = "") -> List[Dict]:
     """Busca secretos en un contenido. Devuelve línea, categoría, gravedad, regla y huella; nunca el valor."""
+    datos = _normalizar_unicode(datos)
     binario = es_binario(datos)
     config = es_config(ruta)
     encontrados: Dict[Tuple[int, str, str], Dict] = {}
@@ -465,6 +498,8 @@ def escanear_contenido(datos: bytes, ruta: str = "") -> List[Dict]:
         if (binario and not regla.binario) or (regla.solo_config and not config):
             continue
         for coincidencia in regla.patron.finditer(datos):
+            if regla.id == "assignment-quoted" and _clave_con_sufijo_no_secreto(coincidencia):
+                continue
             captura = _extraer_valor(coincidencia)
             if regla.entropia is not None:
                 if captura is None or not parece_aleatorio(captura, regla.entropia):
@@ -818,9 +853,17 @@ class Informe:
         }
 
 
+_PARAMETROS_SENSIBLES = re.compile(
+    r"(?i)([?&](?:access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?token|"
+    r"token|apikey|api[_-]?key|password|passwd|pwd|secret|client[_-]?secret|"
+    r"signature|sig|x-amz-signature|x-amz-credential|key|code)=)[^&#\s]+"
+)
+
+
 def ocultar_credenciales_url(texto: str) -> str:
-    """Quita usuario y contraseña de una URL antes de mostrarla: https://usuario:token@host → https://***@host."""
-    return re.sub(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@", r"\1***@", texto)
+    """Redacta credenciales de una URL antes de mostrarla: usuario:contraseña@ y tokens en la query."""
+    texto = re.sub(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@", r"\1***@", texto)
+    return _PARAMETROS_SENSIBLES.sub(r"\1***", texto)
 
 
 # ---------------------------------------------------------------------------
@@ -837,8 +880,30 @@ def _verificar_git() -> None:
         raise FallaGit("No encuentro el comando git. Instálalo y vuelve a intentar.")
 
 
+# Variables de entorno que git evalúa y que un entorno hostil podría aprovechar para
+# ejecutar código arbitrario (p. ej. GIT_SSH_COMMAND, GIT_EXTERNAL_DIFF) o alterar la
+# auditoría (GIT_DIR, GIT_INDEX_FILE). Se eliminan antes de invocar cualquier git.
+_GIT_ENV_PELIGROSAS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PAGER",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_PROXY_COMMAND",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "SSH_ASKPASS",
+)
+
+
 def _entorno_git(*, sin_red: bool = True) -> Dict[str, str]:
-    entorno = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    entorno = {clave: valor for clave, valor in os.environ.items() if clave not in _GIT_ENV_PELIGROSAS}
+    entorno["GIT_TERMINAL_PROMPT"] = "0"
+    entorno["GIT_CONFIG_NOSYSTEM"] = "1"
     if sin_red:
         entorno["GIT_NO_LAZY_FETCH"] = "1"
     return entorno
@@ -857,9 +922,13 @@ def _argumentos_git_local(repo: Path) -> List[str]:
         "-c",
         "core.quotepath=off",
         "-c",
-        "safe.directory=*",
-        "-c",
         "protocol.allow=never",
+        "-c",
+        "log.showSignature=false",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "gpg.program=false",
         "-C",
         str(repo),
     ]
@@ -1017,6 +1086,8 @@ def clonar(url: str, destino: Path) -> Path:
         "-c",
         "core.fsmonitor=false",
         "-c",
+        "core.sshCommand=ssh -o BatchMode=yes",
+        "-c",
         "protocol.ext.allow=never",
         "clone",
         "--bare",
@@ -1025,12 +1096,16 @@ def clonar(url: str, destino: Path) -> Path:
         url,
         str(destino),
     ]
-    resultado = subprocess.run(
-        comando,
-        capture_output=True,
-        check=False,
-        env=_entorno_git(sin_red=False),
-    )
+    try:
+        resultado = subprocess.run(
+            comando,
+            capture_output=True,
+            check=False,
+            timeout=180,
+            env=_entorno_git(sin_red=False),
+        )
+    except subprocess.TimeoutExpired as error:
+        raise FallaGit("El clon tardó demasiado (timeout de 180 s).") from error
     if resultado.returncode != 0:
         detalle = ocultar_credenciales_url(resultado.stderr.decode("utf-8", "replace").strip())
         raise FallaGit("No pude clonar el repositorio. " + detalle)
@@ -1090,10 +1165,9 @@ def _leer_blobs(repo: Path, ids: List[str]) -> Iterator[Tuple[str, bytes]]:
 
 def _arbol_head(repo: Path, prefijo: str = "") -> Dict[str, str]:
     """{ruta: id del blob} de la versión confirmada actual (HEAD)."""
-    try:
-        salida = _git(repo, "ls-tree", "-r", "-z", "--full-tree", "HEAD")
-    except FallaGit:
-        return {}  # Repositorio sin commits aún.
+    if not _git(repo, "rev-parse", "--verify", "--quiet", "HEAD", aceptados=(0, 1)).strip():
+        return {}  # HEAD aún no existe (repositorio sin commits).
+    salida = _git(repo, "ls-tree", "-r", "-z", "--full-tree", "HEAD")
     arbol: Dict[str, str] = {}
     for entrada in salida.split(b"\0"):
         if not entrada:
@@ -1610,7 +1684,11 @@ def auditar_historial(
         informe.avisos.append(
             f"Hay muchos objetos sueltos en el historial; solo busqué el commit de los primeros {max_commits_buscados}."
         )
-    if (repo / "shallow").exists() or (repo / ".git" / "shallow").exists():
+    try:
+        es_superficial = _git(repo, "rev-parse", "--is-shallow-repository").strip() == b"true"
+    except FallaGit:
+        es_superficial = False
+    if es_superficial:
         informe.avisos.append("El clon es superficial (shallow): el historial está incompleto.")
 
 
@@ -1665,6 +1743,36 @@ def revisar_gitignore_head(repo: Path, informe: Informe) -> None:
         break
 
 
+def auditar_staged(
+    repo: Path,
+    informe: Informe,
+    max_bytes: int,
+    patrones_excluir: Tuple[str, ...] = (),
+) -> Set[str]:
+    """Revisa el contenido del índice (git add) para detectar secretos ya agregados aunque
+    hayan sido limpiados del disco. Devuelve las rutas revisadas en el índice."""
+    try:
+        salida = _git(repo, "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR")
+    except FallaGit:
+        return set()
+    rutas = sorted({r.decode("utf-8", "replace") for r in salida.split(b"\0") if r})
+    for ruta in rutas:
+        if _ruta_excluida(ruta, patrones_excluir):
+            continue
+        informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "staged"))
+        try:
+            datos = _git(repo, "show", ":" + ruta)
+        except FallaGit:
+            informe.avisos.append(f"No pude leer el contenido staged de {ruta}.")
+            continue
+        if len(datos) > max_bytes:
+            _registrar_omitido_grande(informe, f"{ruta} (staged)")
+            continue
+        informe.archivos_revisados += 1
+        informe.hallazgos.extend(_hallazgos_de_contenido(datos, ruta, "staged"))
+    return set(rutas)
+
+
 def auditar(
     objetivo: str,
     *,
@@ -1672,6 +1780,8 @@ def auditar(
     max_mb: float = MAX_MB_POR_DEFECTO,
     excluir: Optional[List[str]] = None,
     umbral: str = "low",
+    staged: bool = False,
+    sin_huella: bool = False,
 ) -> Informe:
     """Audita una carpeta local o una URL de git. Es la función principal para usar desde otro script."""
     if umbral not in ORDEN:
@@ -1685,6 +1795,9 @@ def auditar(
     )
     max_bytes = int(max_mb * 1024 * 1024)
     patrones_excluir = _normalizar_exclusiones(excluir)
+
+    if staged and es_url(objetivo):
+        raise ValueError("--staged no aplica a una URL; usa una carpeta local.")
 
     if es_url(objetivo):
         temporal = Path(tempfile.mkdtemp(prefix="sanigit-"))
@@ -1708,7 +1821,14 @@ def auditar(
         carpeta = Path(objetivo).expanduser().resolve()
         if not carpeta.is_dir():
             raise ValueError(f"No existe la carpeta: {carpeta}")
-        if es_repo_git(carpeta):
+        if staged:
+            if not es_repo_git(carpeta):
+                raise ValueError("--staged requiere un repositorio git.")
+            es_bare, raiz_repo, _prefijo = _contexto_repo_local(carpeta)
+            if es_bare:
+                raise ValueError("--staged no aplica a un repositorio bare.")
+            auditar_staged(raiz_repo, informe, max_bytes, patrones_excluir)
+        elif es_repo_git(carpeta):
             es_bare, raiz_repo, prefijo = _contexto_repo_local(carpeta)
             if es_bare:
                 rutas_act, blobs_act = auditar_head(carpeta, informe, max_bytes, patrones_excluir)
@@ -1756,6 +1876,9 @@ def auditar(
         if ORDEN[h.gravedad] >= orden_minimo and not _ruta_excluida(h.archivo, patrones_excluir)
     ]
     informe.hallazgos.sort(key=lambda h: (-ORDEN[h.gravedad], h.lugar != "actual", h.archivo, h.linea or 0))
+    if sin_huella:
+        for h in informe.hallazgos:
+            h.huella = None
     return informe
 
 
@@ -1783,6 +1906,14 @@ def _sanitizar_celda_csv(valor: object) -> object:
     return valor
 
 
+_ESC_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _escapar_control(texto: str) -> str:
+    """Escapa caracteres de control para impedir inyección de secuencias ANSI en la terminal."""
+    return _ESC_CONTROL.sub(lambda m: "\\x%02x" % ord(m.group()), texto)
+
+
 def imprimir(informe: Informe, umbral: str, limite: int = 200, *, archivo: Optional[TextIO] = None) -> None:
     salida = archivo if archivo is not None else sys.stdout
     conteo = informe.conteo()
@@ -1799,12 +1930,16 @@ def imprimir(informe: Informe, umbral: str, limite: int = 200, *, archivo: Optio
     if not visibles:
         print(f"Sin hallazgos desde la gravedad «{umbral}».", file=salida)
     for hallazgo in visibles[:limite]:
-        lugar = hallazgo.archivo + (f":{hallazgo.linea}" if hallazgo.linea else "")
-        partes = [f"[{NOMBRE_GRAVEDAD[hallazgo.gravedad]}]", hallazgo.descripcion, "·", lugar]
+        lugar = _escapar_control(hallazgo.archivo) + (f":{hallazgo.linea}" if hallazgo.linea else "")
+        partes = [f"[{NOMBRE_GRAVEDAD[hallazgo.gravedad]}]", _escapar_control(hallazgo.descripcion), "·", lugar]
         if hallazgo.lugar == "historial":
             partes.append("· solo en historial")
             if hallazgo.commit:
-                partes.append(f"(commit {hallazgo.commit}, {hallazgo.autor}, {hallazgo.fecha})")
+                autor = _escapar_control(hallazgo.autor or "")
+                fecha = _escapar_control(hallazgo.fecha or "")
+                partes.append(f"(commit {hallazgo.commit}, {autor}, {fecha})")
+        elif hallazgo.lugar == "staged":
+            partes.append("· en el índice (staged, sin commit)")
         elif hallazgo.commit == "HEAD":
             if _clave_hallazgo(hallazgo) in informe._solo_en_head:
                 partes.append("· confirmado en HEAD (modificado o borrado en disco sin commit)")
@@ -1821,12 +1956,12 @@ def imprimir(informe: Informe, umbral: str, limite: int = 200, *, archivo: Optio
         print(file=salida)
         print(
             "{} archivos grandes sin revisar por dentro (más de --max-mb): {}".format(
-                len(informe.omitidos_grandes), ", ".join(informe.omitidos_grandes[:5])
+                len(informe.omitidos_grandes), ", ".join(_escapar_control(r) for r in informe.omitidos_grandes[:5])
             ),
             file=salida,
         )
     for aviso in informe.avisos:
-        print("Aviso: " + aviso, file=salida)
+        print("Aviso: " + _escapar_control(aviso), file=salida)
     if any(h.lugar == "historial" or h.commit == "HEAD" for h in visibles):
         print(file=salida)
         print(
@@ -1900,6 +2035,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("objetivo", help="Carpeta local (por ejemplo . o C:\\ruta\\repo) o URL de git.")
     parser.add_argument("--solo-actual", action="store_true", help="No revisa el historial, solo la versión actual.")
     parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="Audita solo el contenido del índice (git add), útil en hooks pre-commit. Requiere un repositorio "
+        "git con índice; detecta secretos staged aunque ya no estén en disco.",
+    )
+    parser.add_argument(
         "--umbral",
         default="low",
         choices=GRAVEDADES,
@@ -1922,6 +2063,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         metavar="PATRON",
         help="Ignora hallazgos en rutas que cumplan el patrón, por ejemplo 'tests/*'. Se puede repetir.",
     )
+    parser.add_argument(
+        "--fallar-si-omitidos",
+        action="store_true",
+        help="Devuelve código 1 si algún archivo quedó sin revisar por dentro por superar --max-mb, en lugar de "
+        "pasar en silencio (evita evasión por tamaño).",
+    )
+    parser.add_argument(
+        "--sin-huella",
+        action="store_true",
+        help="No incluye la huella SHA-256 truncada de cada secreto en la salida (más privacidad; impide "
+        "correlacionar el mismo secreto entre varias ubicaciones).",
+    )
     parser.add_argument("--version", action="version", version="sanigit " + VERSION)
     try:
         args = parser.parse_args(argv)
@@ -1937,12 +2090,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             max_mb=args.max_mb,
             excluir=args.excluir,
             umbral=args.umbral,
+            staged=args.staged,
+            sin_huella=args.sin_huella,
         )
     except ValueError as error:
         print(error, file=sys.stderr)
         return SALIDA_USO
     except FallaGit as error:
         print(error, file=sys.stderr)
+        return SALIDA_FALLA
+    except (OSError, OverflowError) as error:
+        print(f"Error de sistema o numérico: {error}", file=sys.stderr)
         return SALIDA_FALLA
     salida_a_stdout = (args.json is not None and str(args.json) == "-") or (
         args.csv is not None and str(args.csv) == "-"
@@ -1958,6 +2116,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         if str(args.csv) != "-":
             print(f"Hallazgos CSV: {args.csv}", file=destino_humano)
     hay = any(ORDEN[h.gravedad] >= ORDEN[args.umbral] for h in informe.hallazgos)
+    if args.fallar_si_omitidos and informe.omitidos_grandes:
+        print(
+            f"No se pudo revisar por dentro {len(informe.omitidos_grandes)} archivo(s) que superan --max-mb: "
+            f"{', '.join(informe.omitidos_grandes[:5])}",
+            file=destino_humano,
+        )
+        hay = True
     return SALIDA_HALLAZGOS if hay else SALIDA_LIMPIA
 
 
