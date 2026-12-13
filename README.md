@@ -1,105 +1,314 @@
 # Sanigit
 
-Auditoría de repositorios Git desde la consola en busca de secretos (llaves privadas, tokens de proveedores, cadenas de conexión, asignaciones y secretos expuestos en frontend) y archivos sensibles (`.env`, certificados, volcados, perfiles de navegador), tanto en el estado actual como en todo el historial.
+**Auditoría de secretos y archivos sensibles en repositorios Git, 100 % offline, sin dependencias externas y con redacción criptográfica Zero-Leak.**
 
-- **Cero dependencias externas:** solo Python 3.8+ y `git`.
-- **Multiplataforma:** Windows, Ubuntu/Linux y macOS.
-- **Sin fugas:** nunca imprime ni guarda el valor en claro de un secreto; solo reporta ubicación y una huella SHA-256 truncada a 12 caracteres hex.
+[![CI y Release](https://img.shields.io/github/actions/workflow/status/danielherrodri/sanigit/release.yml?branch=main&label=CI%20y%20Release)](https://github.com/danielherrodri/sanigit/actions/workflows/release.yml)
+[![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](https://github.com/danielherrodri/sanigit/blob/main/pyproject.toml)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-10B981)](https://github.com/danielherrodri/sanigit/blob/main/sanigit.py)
+[![100% Offline](https://img.shields.io/badge/runtime-100%25%20offline-0EA5E9)](#por-qué-sanigit)
+[![Version v1.0.1](https://img.shields.io/badge/release-v1.0.1-F59E0B)](https://github.com/danielherrodri/sanigit/releases/tag/v1.0.1)
+[![License: MIT](https://img.shields.io/badge/license-MIT-6366F1)](https://github.com/danielherrodri/sanigit/blob/main/LICENSE)
+
+---
+
+## Demo en 10 segundos
+
+```console
+$ sanigit . --umbral high
+
+Sanigit · auditoría de .
+Archivos actuales revisados: 3 · versiones antiguas revisadas: 1
+Hallazgos: 2 CRÍTICA · 0 ALTA · 0 MEDIA · 0 BAJA
+
+[CRÍTICA] Llave secreta de AWS · config.yaml:1 · en disco (sin commit) · huella f32dda1376ee
+[CRÍTICA] Token de GitHub · src/client.py:1 · solo en historial (commit 0f3f30c40ff19ba97dea70f82d2885da1fa81500, dev, 2026-12-12) · huella f348f0c99d22
+
+Un secreto confirmado en git (en HEAD o en el historial) sigue expuesto para quien clone el repo:
+rótalo (cámbialo en el proveedor) aunque ya lo hayas quitado de tus archivos locales.
+```
+
+*(Código de salida: `1` — bloquea automáticamente un hook `pre-commit` o un pipeline de CI/CD).*
+
+---
+
+## ¿Por qué Sanigit?
+
+- **Cero dependencias externas (`stdlib` + `git`):** escrito en un único módulo Python 3.8+ usando exclusivamente la librería estándar y el binario `git`. Desplegable sin PyPI en entornos *air-gapped*, runners efímeros, contenedores mínimos y servidores corporativos restringidos.
+- **Escaneo en 3 capas + soporte Git SHA-1 / SHA-256:** inspecciona en una sola pasada:
+  1. **Árbol de trabajo en disco** (incluyendo archivos sin seguimiento no ignorados por `.gitignore`).
+  2. **`HEAD` confirmado** (distingue secretos sin commit de secretos ya confirmados en `HEAD`, incluso si fueron modificados o borrados localmente sin hacer commit).
+  3. **Historial completo de Git** (`--all` en streaming vía `git rev-list` + `git cat-file --batch`), atribuyendo cada hallazgo al primer commit y ruta original donde apareció, tanto en repositorios SHA-1 como SHA-256.
+- **Diseño *Zero-Leak* por defecto:** jamás almacena, imprime ni exporta el valor en claro de un secreto. Solo reporta ubicación (`archivo`, `linea`, `commit`, `autor`, `fecha`) y una `huella` `SHA-256` truncada a 12 caracteres hexadecimales para correlacionar el mismo secreto repetido entre archivos o commits. Redacta además credenciales embebidas en URLs (`https://***@host`).
+- **Subprocesos Git endurecidos y sin *deadlocks*:** desactiva hooks (`core.hooksPath`), `fsmonitor`, `sshCommand`, reemplazos de objetos (`--no-replace-objects`), prompts interactivos y red (`protocol.allow=never` en local; `protocol.ext.allow=never` al clonar URLs), drenando `stderr` en hilos dedicados para evitar bloqueos de tuberías en repositorios de gran volumen.
+- **Piping limpio (`stdout`/`stderr`) y CSV seguro para Excel:** cuando exportas con `--json -` o `--csv -`, la carga estructurada va a `stdout` y el resumen humano pasa automáticamente a `stderr` para no romper tuberías (`| jq`). La exportación CSV neutraliza *CSV Formula Injection* anteponiendo `'` a celdas que comiencen con `=`, `+`, `-`, `@`, `\t` o `\r`.
 
 ---
 
 ## Instalación y ejecución rápida
 
-Requisitos: **Python 3.8+** y **`git`** en el `PATH`.
+Requisitos: **Python 3.8+** y **`git`** en el `PATH` (Linux, macOS o Windows).
 
-### Opción A — Ejecutar sin instalar (`uvx`, Windows / Ubuntu / macOS)
+### 1. Ejecución efímera sin instalar (`uvx`)
 
 ```bash
 uvx --from git+https://github.com/danielherrodri/sanigit@v1.0.1 sanigit .
 ```
 
-### Opción B — Instalar como comando global (`pipx` o `pip`)
+### 2. Instalación aislada como CLI global (`pipx` / `pip`)
 
 ```bash
-# Recomendado (aislado con pipx)
+# Recomendado: entorno aislado con pipx
 pipx install git+https://github.com/danielherrodri/sanigit@v1.0.1
 
-# O con pip directamente
-pip install git+https://github.com/danielherrodri/sanigit@v1.0.1
-```
+# Alternativa con pip en un entorno virtual
+python3 -m pip install git+https://github.com/danielherrodri/sanigit@v1.0.1
 
-Una vez instalado, ejecuta desde cualquier carpeta:
-
-```bash
 sanigit .
 ```
 
-### Opción C — Descarga directa de un solo archivo (GitHub Releases)
+### 3. Archivo único (`sanigit.py`) con verificación SHA-256
 
-**Ubuntu / Linux / macOS:**
+**Linux / macOS:**
 
 ```bash
-curl -fsSLO https://github.com/danielherrodri/sanigit/releases/latest/download/sanigit.py
+curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.1/sanigit.py
+curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.1/SHA256SUMS.txt
+grep "  sanigit.py$" SHA256SUMS.txt | sha256sum -c -
 python3 sanigit.py .
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-irm https://github.com/danielherrodri/sanigit/releases/latest/download/sanigit.py -OutFile sanigit.py
-python sanigit.py .
+$base = "https://github.com/danielherrodri/sanigit/releases/download/v1.0.1"
+irm "$base/sanigit.py" -OutFile sanigit.py
+irm "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+
+$esperado = (Select-String -Path SHA256SUMS.txt -Pattern "  sanigit\.py$").Line.Split(" ")[0]
+$actual   = (Get-FileHash .\sanigit.py -Algorithm SHA256).Hash.ToLower()
+if ($actual -ne $esperado) { throw "Checksum SHA-256 inválido para sanigit.py" }
+
+python .\sanigit.py .
 ```
 
-*(Opcional: verifica la integridad descargando también `SHA256SUMS.txt` del mismo release).*
+> **Nota (repositorios públicos vs privados):** los comandos anteriores consumen directamente los assets públicos del Release. Si alojas un mirror o fork privado, descarga y verifica los mismos artefactos autenticándote con GitHub CLI (`gh release download v1.0.1 -R org/sanigit -p "sanigit.py" -p "SHA256SUMS.txt"`) o enviando `Authorization: Bearer $GH_TOKEN`.
 
 ---
 
-## Uso
+## Matriz real de detección
 
-```bash
-# Auditar el repo actual (disco + HEAD + todo el historial)
-sanigit .
+### A. Reglas de contenido (`detector: "contenido"`)
 
-# Auditar una URL remota (clon --bare temporal)
-sanigit https://github.com/organizacion/repo.git
+Las reglas marcadas con **Binario** también inspeccionan archivos binarios/compilados (como `.pyc` o artefactos empaquetados); las reglas con **Entropía** aplican validación de entropía de Shannon, estructura léxica y descarte de plantillas (`${VAR}`, `{{VAR}}`), marcadores (`EXAMPLE`, `changeme`) y sufijos no secretos (`_ERROR`, `_MSG`, `_URL`, `_MODEL`, `_TIMEOUT`, etc.).
 
-# Solo versión actual, fallando desde gravedad alta
-sanigit . --solo-actual --umbral high
+| Gravedad | Regla (`id`) | Categoría | Qué detecta | Binario |
+| :---: | --- | --- | --- | :---: |
+| **CRÍTICA** | `private-key-header` | `private_key` | Cabeceras PEM/PGP `-----BEGIN ... PRIVATE KEY-----` | Sí |
+| **CRÍTICA** | `service-account-key` | `service_account_key` | Campo `"private_key"` con entropía alta en JSON de Google Cloud | No |
+| **CRÍTICA** | `aws-secret-access-key` | `aws_secret_key` | Asignaciones de `aws_secret_access_key` (40 caracteres Base64, entropía ≥ 3.5) | No |
+| **CRÍTICA** | `github-token` | `github_token` | Tokens `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` y `github_pat_` | Sí |
+| **CRÍTICA** | `openai-key` | `openai_key` | Llaves `sk-`, `sk-proj-`, `sk-svcacct-` y `sk-admin-` | Sí |
+| **CRÍTICA** | `anthropic-key` | `anthropic_key` | Llaves `sk-ant-api...`, `sk-ant-admin...` y `sk-ant-sid...` | Sí |
+| **CRÍTICA** | `groq-key` | `groq_key` | Llaves de API de Groq (`gsk_...`) | Sí |
+| **CRÍTICA** | `huggingface-token` | `huggingface_token` | Tokens de Hugging Face (`hf_...`) | Sí |
+| **CRÍTICA** | `google-api-key` | `google_api_key` | Llaves de API de Google (`AIzaSy...`) | Sí |
+| **CRÍTICA** | `google-oauth-secret` | `google_oauth_secret` | Secretos de cliente OAuth de Google (`GOCSPX-...`) | Sí |
+| **CRÍTICA** | `stripe-secret-key` | `stripe_key` | Llaves productivas de Stripe (`sk_live_...`, `rk_live_...`) | Sí |
+| **CRÍTICA** | `supabase-access-token` | `supabase_key` | Tokens de acceso de Supabase (`sbp_...`) | Sí |
+| **CRÍTICA** | `polar-token` | `polar_token` | Tokens de Polar (`polar_oat_`, `polar_pat_`, `polar_sk_`) | Sí |
+| **CRÍTICA** | `slack-token` | `slack_token` | Tokens de Slack (`xox[abeoprs]-...`) | Sí |
+| **CRÍTICA** | `telegram-bot-token` | `telegram_token` | Tokens de Bot API de Telegram (`<id>:AA...`) | Sí |
+| **CRÍTICA** | `sendgrid-key` | `sendgrid_key` | Llaves de API de SendGrid (`SG.<id>.<secret>`) | Sí |
+| **CRÍTICA** | `npm-token` | `npm_token` | Tokens de publicación/acceso de npm (`npm_...`) | Sí |
+| **CRÍTICA** | `pypi-token` | `pypi_token` | Macaroons de API de PyPI (`pypi-AgEIcHlwaS5vcmc...`) | Sí |
+| **CRÍTICA** | `jfrog-artifactory` | `jfrog_artifactory` | Llaves de JFrog Artifactory (`AKCp...`) | Sí |
+| **CRÍTICA** | `connection-password` | `database_credential` | Contraseñas en URIs (`postgres`/`postgresql`, `mysql`, `mariadb`, `mssql`, `sqlserver`, `oracle`, `cockroachdb`, `clickhouse` + drivers `+asyncpg`/etc., `mongodb`/`+srv`, `redis`/`rediss`, `amqp`/`amqps`, Artifactory) | No |
+| **CRÍTICA** | `frontend-bundle-secret` | `frontend_bundle_secret` | Asignación con valor literal secreto en variables públicas de frontend (`VITE_`, `NEXT_PUBLIC_`, `EXPO_PUBLIC_`, `NUXT_PUBLIC_`, `PUBLIC_`) | No |
+| **ALTA** | `aws-access-key-id` | `aws_access_key` | IDs de acceso AWS `AKIA...` / `ASIA...` (ignora llaves dummy `...EXAMPLE`) | Sí |
+| **ALTA** | `frontend-bundle-secret-ref` | `frontend_bundle_secret` | Referencias `import.meta.env.*` / `process.env.*` a variables públicas con nombre de secreto | No |
+| **ALTA** | `slack-webhook` | `slack_token` | Webhooks entrantes `https://hooks.slack.com/services/...` | Sí |
+| **ALTA** | `jwt` | `jwt` | Tokens JWT firmados de 3 segmentos (`eyJ...`) | Sí |
+| **MEDIA** | `assignment-env` / `assignment-config` / `assignment-quoted` | `generic_secret_assignment` | Asignaciones de `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN`, `API_KEY`, `CRYPTO_KEY`, `PRIVATE_KEY`, `ACCESS_KEY` con alta entropía o passphrases (`len ≥ 24`, `entropía ≥ 3.8`) | No |
 
-# Excluir carpetas o archivos específicos
-sanigit . --excluir tests --excluir "*/fixtures/*"
+### B. Reglas de ruta y archivos sensibles (`detector: "ruta"`)
 
-# Exportar JSON o CSV a archivo (CSV protegido contra Formula Injection)
-sanigit . --json informe.json --csv hallazgos.csv
+Se evalúan incluso cuando un archivo supera `--max-mb`, evitando que volcados o bases de datos pesadas pasen desapercibidos. Además, Sanigit audita `.gitignore` y emite un aviso si falta o no cubre `.env`.
 
-# Piping limpio a stdout (el resumen humano va a stderr)
-sanigit . --json - | jq '.resumen'
+| Gravedad | Reglas (`id`) | Categoría | Archivos y directorios detectados |
+| :---: | --- | --- | --- |
+| **CRÍTICA** | `env-file`, `env-variant` | `env_file` | `.env` y variantes `.env.*` (excluye `.env.example` y `.env.sample`) |
+| **CRÍTICA** | `key-suffix`, `ssh-identity` | `key_material` | `.key`, `.pem`, `.p12`, `.pfx`, `.jks`, `.keystore`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa` |
+| **CRÍTICA** | `ai-scoped-mcp-or-auth` | `ai_agent_config` | `mcp.json`, `auth.json`, `.credentials.json` dentro de `.cursor/`, `.claude/`, `.opencode/`, `.hermes/`, `.codex/`, `.continue/` |
+| **CRÍTICA** | `browser-store`, `browser-store-scoped` | `browser_profile` | `Login Data`, `Login Data For Account`; y `Cookies`, `Web Data`, `History`, `Local State` (+ `-wal`/`-journal`/`-shm`) dentro de directorios de navegador o automatización (`Chrome`, `Edge`, `Brave`, `Playwright`, `Puppeteer`, `Selenium`, `User Data`) |
+| **ALTA** | `env-suffix` | `env_file` | Archivos con sufijo `*.env` |
+| **ALTA** | `credential-name` | `credential_file` | Archivos de datos/configuración que contengan `vault`, `master.key`, `service-account`, `service_account` o `credentials` |
+| **ALTA** | `ai-mcp-file` | `ai_agent_config` | `.mcp.json`, `claude_desktop_config.json`, `.claude.json`, `settings.local.json` |
+| **ALTA** | `browser-profile-dir`, `browser-default-dir` | `browser_profile` | Directorios `chrome_debug_profile`, `chrome*profile*`, `User Data` y perfiles `Default` de navegador |
+| **ALTA** | `database-file` | `database` | `.sqlite`, `.sqlite3`, `.db`, `.dump`, `.bak`, `.mdb`, `.accdb` |
+| **MEDIA** | `extract-csv` | `database` | Archivos `.csv` ubicados en carpetas de respaldo/extracción (`backup`, `dumps`, `exports`, `extracciones`, `volcados`) |
+| **MEDIA** | `archive` | `archive` | `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, `.txz`, `.zip`, `.7z` |
+| **BAJA** | `python-cache-dir`, `python-bytecode` | `noise` | `__pycache__/` y `*.pyc` versionados o presentes en el árbol auditado |
+
+---
+
+## Recetas listas para CI/CD y Git Hooks
+
+### Hook local `.git/hooks/pre-commit`
+
+Guarda este script en `.git/hooks/pre-commit` y dale permisos de ejecución (`chmod +x .git/hooks/pre-commit`) para bloquear commits locales con hallazgos de gravedad `ALTA` o `CRÍTICA` en el estado actual:
+
+```sh
+#!/usr/bin/env sh
+set -eu
+
+if command -v sanigit >/dev/null 2>&1; then
+  exec sanigit . --solo-actual --umbral high
+elif [ -f "./sanigit.py" ]; then
+  exec python3 ./sanigit.py . --solo-actual --umbral high
+else
+  echo "sanigit no está instalado. Instálalo con: pipx install git+https://github.com/danielherrodri/sanigit@v1.0.1" >&2
+  exit 1
+fi
 ```
+
+### GitHub Actions (bloqueo de Pull Requests y ramas)
+
+Copia este workflow en `.github/workflows/secret-scan.yml`. Usa `fetch-depth: 0` para auditar también todos los commits introducidos en el historial, y falla automáticamente si `sanigit` devuelve código `1` (hallazgos) o `3` (error de Git):
+
+```yaml
+name: Secret Audit
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  sanigit:
+    name: Auditar secretos con Sanigit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout completo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Descargar y verificar Sanigit v1.0.1
+        run: |
+          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.1/sanigit.py
+          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.1/SHA256SUMS.txt
+          grep "  sanigit.py$" SHA256SUMS.txt | sha256sum -c -
+
+      - name: Ejecutar auditoría (bloquea en gravedad ALTA o CRÍTICA)
+        run: python3 -B sanigit.py . --umbral high
+```
+
+---
+
+## Referencia completa del CLI, Esquema JSON y Códigos de Salida
+
+### Argumentos del CLI
+
+```text
+sanigit [-h] [--solo-actual] [--umbral {low,medium,high,critical}]
+        [--json JSON] [--csv CSV] [--max-mb MAX_MB] [--excluir PATRON]
+        [--version]
+        objetivo
+```
+
+| Argumento | Por defecto | Descripción |
+| --- | :---: | --- |
+| `objetivo` | *(obligatorio)* | Carpeta local (`.`, `/ruta/repo`, `C:\ruta\repo`) o URL de Git (`https://`, `ssh://`, `git@host:org/repo.git`, `file://`). Las URLs se auditan en un clon `--bare` temporal que se elimina al terminar. |
+| `--solo-actual` | `False` | Omite el escaneo del historial de commits y revisa solo la versión actual (disco + `HEAD`). |
+| `--umbral` | `low` | Gravedad mínima (`low`, `medium`, `high`, `critical`) que se imprime, se exporta y activa el código de salida `1`. |
+| `--json RUTA` | — | Escribe el informe filtrado por `--umbral` en JSON UTF-8. Si `RUTA` es `-`, escribe el JSON en `stdout` y envía el reporte humano a `stderr`. |
+| `--csv RUTA` | — | Escribe los hallazgos filtrados por `--umbral` en CSV (`utf-8-sig` en disco para compatibilidad con Excel, sanitizado contra *Formula Injection*). Si `RUTA` es `-`, escribe en `stdout` y redirige el texto humano a `stderr`. |
+| `--max-mb FLOAT` | `5` | Tamaño máximo en MB para inspeccionar el contenido de un archivo o blob (`> 0`). Los archivos mayores se registran en `omitidos_por_tamano` pero siguen evaluándose por nombre/ruta. |
+| `--excluir PATRON` | `[]` | Excluye rutas que coincidan con el patrón (`fnmatch`, repetible; `--excluir tests` excluye `tests` y `tests/*`). |
+| `--version` | — | Muestra la versión (`sanigit 1.0.1`) y termina con código `0`. |
+| `-h`, `--help` | — | Muestra la ayuda del CLI y termina con código `0`. |
+
+### Piping a `jq` y esquema JSON real
+
+```console
+$ sanigit . --umbral high --json - | jq '{herramienta, resumen, primer_hallazgo: .hallazgos[0]}'
+```
+
+*(El resumen legible se imprime en `stderr`; por `stdout` viaja únicamente JSON válido):*
+
+```json
+{
+  "herramienta": "sanigit 1.0.1",
+  "resumen": {
+    "critical": 2,
+    "high": 0,
+    "medium": 0,
+    "low": 0
+  },
+  "primer_hallazgo": {
+    "gravedad": "critical",
+    "categoria": "aws_secret_key",
+    "regla": "aws-secret-access-key",
+    "archivo": "config.yaml",
+    "linea": 1,
+    "lugar": "actual",
+    "commit": null,
+    "autor": null,
+    "fecha": null,
+    "huella": "f32dda1376ee",
+    "detector": "contenido",
+    "descripcion": "Llave secreta de AWS"
+  }
+}
+```
+
+> **Columnas del reporte `--csv`:** `gravedad,descripcion,categoria,regla,archivo,linea,lugar,commit,autor,fecha,huella,detector`.
 
 ### Códigos de salida
 
-| Código | Significado |
-| :---: | --- |
-| `0` | Sin hallazgos desde `--umbral` |
-| `1` | Se encontraron hallazgos desde `--umbral` |
-| `2` | Error de uso o argumentos inválidos |
-| `3` | Falla de Git (ausencia de `git`, repo corrupto, permisos, etc.) |
+| Código | Constante | Condición |
+| :---: | --- | --- |
+| `0` | `SALIDA_LIMPIA` | Auditoría completada sin hallazgos con gravedad igual o superior a `--umbral` (o ejecución de `--help` / `--version`). |
+| `1` | `SALIDA_HALLAZGOS` | Se detectó al menos un hallazgo con gravedad igual o superior a `--umbral`. |
+| `2` | `SALIDA_USO` | Error de uso o argumentos inválidos (carpeta inexistente, `--max-mb <= 0`, `--umbral` inválido o `--json -` junto con `--csv -`). |
+| `3` | `SALIDA_FALLA` | Falla de Git (`git` ausente en `PATH`, repositorio corrupto, error de permisos/propiedad, fallo de red al clonar una URL). |
 
 ---
 
-## Desarrollo y tests
+## Desarrollo, Tests y Releases
+
+La suite de pruebas construye repositorios Git temporales reales y ensambla todos los secretos sintéticos dinámicamente en tiempo de ejecución para no activar falsos positivos ni protecciones de *push*:
 
 ```bash
-python -B -m unittest discover -s . -p "test_*.py" -v
-python sanigit.py . --solo-actual
+# Ejecutar la suite completa de tests (sin escribir bytecode .pyc)
+python3 -B -m unittest -v
+
+# Auto-auditar el propio árbol de trabajo del repositorio
+python3 -B sanigit.py . --solo-actual
 ```
 
-## Publicar un nuevo release
+*(En Windows puedes usar `python` en lugar de `python3`).*
 
-1. Actualiza `VERSION` en `sanigit.py` (ej. `"1.0.1"`).
-2. Haz commit en `main`, crea el tag con el mismo número y súbelo:
+### Publicar una nueva versión
+
+1. Actualiza la constante `VERSION` en `sanigit.py` (el paquete lee `sanigit.VERSION` dinámicamente desde `pyproject.toml`).
+2. Confirma los cambios en `main`, crea un tag anotado `v<VERSION>` coincidente y empújalo:
    ```bash
-   git tag -a v1.0.1 -m "Release v1.0.1"
+   git tag -a v1.0.2 -m "Release v1.0.2"
    git push origin main --follow-tags
    ```
-3. GitHub Actions ejecutará los tests en Ubuntu, Windows y macOS, compilará los paquetes (`.whl`, `.tar.gz`) y publicará el Release con `sanigit.py`, los paquetes y `SHA256SUMS.txt`.
+3. El workflow **CI y Release** (`.github/workflows/release.yml`) ejecutará la matriz de tests en Ubuntu (Python 3.8, 3.11, 3.13), Windows (3.11, 3.13) y macOS (3.11, 3.13), validará que el tag coincida exactamente con `sanigit.VERSION`, probará el `.whl` en un entorno limpio y publicará el GitHub Release con `sanigit.py`, `.whl`, `.tar.gz` y `SHA256SUMS.txt`.
+
+---
+
+## Licencia
+
+Distribuido bajo la licencia [MIT](LICENSE).

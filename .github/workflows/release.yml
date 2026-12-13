@@ -57,6 +57,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Checkout
@@ -114,6 +116,15 @@ jobs:
           (dist / "SHA256SUMS.txt").write_text("\n".join(lineas) + "\n", encoding="utf-8")
           print((dist / "SHA256SUMS.txt").read_text(encoding="utf-8"))
           PY
+
+      - name: Generar atestación SLSA Build Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/sanigit.py
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
 
       - name: Publicar GitHub Release
         uses: softprops/action-gh-release@v2

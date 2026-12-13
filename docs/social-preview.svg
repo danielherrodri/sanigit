@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" fill="none" role="img" aria-label="Sanigit: Git Secret Auditing. Zero Dependencies. Zero Leaks.">
+  <defs>
+    <radialGradient id="terminal-halo" cx="0.74" cy="0.50" r="0.44" fx="0.74" fy="0.50">
+      <stop offset="0%" stop-color="#131C2E" stop-opacity="1" />
+      <stop offset="55%" stop-color="#131C2E" stop-opacity="0.65" />
+      <stop offset="100%" stop-color="#0B0F17" stop-opacity="0" />
+    </radialGradient>
+    <pattern id="subtle-grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1F2937" stroke-width="0.6" stroke-opacity="0.28" />
+    </pattern>
+  </defs>
+
+  <!-- Base Dark Security Background -->
+  <rect width="1280" height="640" fill="#0B0F17" />
+  <rect width="1280" height="640" fill="url(#subtle-grid)" />
+  <rect width="1280" height="640" fill="url(#terminal-halo)" />
+
+  <!-- LEFT COLUMN (55% · Safe Zone x >= 64, y in 64..576) -->
+  <g id="left-column">
+    <!-- Top Monospace Tag -->
+    <circle cx="74" cy="144" r="9" fill="#34D399" fill-opacity="0.16" />
+    <circle cx="74" cy="144" r="4.5" fill="#34D399" />
+    <text x="92" y="150" fill="#F9FAFB" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', ui-monospace, monospace" font-size="18" font-weight="600" letter-spacing="0.3">
+      sanigit <tspan fill="#9CA3AF" font-weight="400">· sanigit.py</tspan>
+    </text>
+
+    <!-- Main Headline (54px Bold Sans-Serif) -->
+    <text x="64" y="230" fill="#F9FAFB" font-family="'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="54" font-weight="800" letter-spacing="-1.2">
+      Git Secret Auditing.
+    </text>
+    <text x="64" y="296" fill="#F9FAFB" font-family="'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="54" font-weight="800" letter-spacing="-1.2">
+      Zero Dependencies.
+    </text>
+    <text x="64" y="362" fill="#34D399" font-family="'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="54" font-weight="800" letter-spacing="-1.2">
+      Zero Leaks.
+    </text>
+
+    <!-- Supporting Technical Line -->
+    <text x="65" y="418" fill="#9CA3AF" font-family="'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="19" font-weight="400">
+      Audits working tree, HEAD &amp; Git history with SHA-256 redaction.
+    </text>
+
+    <!-- 3 Feature Pills (y = 472..516) -->
+    <g id="feature-pills" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', ui-monospace, monospace" font-size="14" font-weight="500">
+      <!-- Pill 1 -->
+      <rect x="64" y="472" width="190" height="44" rx="22" fill="#111827" stroke="#1F2937" stroke-width="1.5" />
+      <text x="159" y="499" fill="#F9FAFB" text-anchor="middle">Python 3.8+ stdlib</text>
+
+      <!-- Pill 2 -->
+      <rect x="266" y="472" width="144" height="44" rx="22" fill="#111827" stroke="#1F2937" stroke-width="1.5" />
+      <text x="338" y="499" fill="#F9FAFB" text-anchor="middle">100% Offline</text>
+
+      <!-- Pill 3 -->
+      <rect x="422" y="472" width="176" height="44" rx="22" fill="#111827" stroke="#1F2937" stroke-width="1.5" />
+      <text x="510" y="499" fill="#F9FAFB" text-anchor="middle">3-Layer Git Scan</text>
+    </g>
+  </g>
+
+  <!-- RIGHT COLUMN (45% · Terminal Window x = 704..1216, y = 128..516) -->
+  <g id="terminal-window">
+    <!-- Drop Shadow Approximation -->
+    <rect x="708" y="134" width="508" height="388" rx="12" fill="#030712" fill-opacity="0.55" />
+
+    <!-- Terminal Card -->
+    <rect x="704" y="128" width="512" height="388" rx="12" fill="#111827" stroke="#1F2937" stroke-width="1" />
+
+    <!-- Terminal Titlebar -->
+    <circle cx="730" cy="152" r="5.5" fill="#374151" />
+    <circle cx="749" cy="152" r="5.5" fill="#374151" />
+    <circle cx="768" cy="152" r="5.5" fill="#374151" />
+    <text x="960" y="157" fill="#9CA3AF" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', ui-monospace, monospace" font-size="13" text-anchor="middle">
+      sanigit — audit
+    </text>
+    <line x1="704" y1="176" x2="1216" y2="176" stroke="#1F2937" stroke-width="1" />
+
+    <!-- Terminal Content: Strictly 5 Monospace Lines (20px) -->
+    <g font-family="'JetBrains Mono', 'Fira Code', 'Consolas', ui-monospace, monospace" font-size="20">
+      <!-- Line 1: Command -->
+      <text x="732" y="226" fill="#F9FAFB" font-weight="500">
+        <tspan fill="#34D399">$</tspan> sanigit . --umbral high
+      </text>
+
+      <!-- Line 2: Critical Finding -->
+      <text x="732" y="284" fill="#F87171" font-weight="700">
+        [CRÍTICA] <tspan fill="#F9FAFB" font-weight="600">Llave secreta de AWS</tspan>
+      </text>
+
+      <!-- Line 3: File Location & Layer -->
+      <text x="732" y="334" fill="#9CA3AF">
+        <tspan fill="#F9FAFB">config.yaml:1</tspan> · confirmado en HEAD
+      </text>
+
+      <!-- Line 4: Truncated 12-char SHA-256 Redacted Fingerprint -->
+      <rect x="726" y="362" width="372" height="34" rx="6" fill="#34D399" fill-opacity="0.10" />
+      <text x="734" y="386" fill="#34D399" font-weight="600">
+        huella f32dda1376ee <tspan fill="#9CA3AF" font-weight="400">· [REDACTED]</tspan>
+      </text>
+
+      <!-- Subtle Divider -->
+      <line x1="732" y1="426" x2="1188" y2="426" stroke="#1F2937" stroke-width="1" stroke-dasharray="4 4" />
+
+      <!-- Line 5: Exit Code Summary -->
+      <text x="732" y="472" fill="#9CA3AF">
+        Hallazgos: <tspan fill="#F87171" font-weight="600">1 CRÍTICA</tspan> · <tspan fill="#F9FAFB">exit code 1</tspan>
+      </text>
+    </g>
+  </g>
+</svg>
