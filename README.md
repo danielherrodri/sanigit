@@ -38,7 +38,7 @@ rótalo (cámbialo en el proveedor) aunque ya lo hayas quitado de tus archivos l
   1. **Árbol de trabajo en disco** (incluyendo archivos sin seguimiento no ignorados por `.gitignore`).
   2. **`HEAD` confirmado** (distingue secretos sin commit de secretos ya confirmados en `HEAD`, incluso si fueron modificados o borrados localmente sin hacer commit).
   3. **Historial completo de Git** (`--all` en streaming vía `git rev-list` + `git cat-file --batch`), atribuyendo cada hallazgo al primer commit y ruta original donde apareció, tanto en repositorios SHA-1 como SHA-256.
-- **Diseño *Zero-Leak* por defecto:** jamás almacena, imprime ni exporta el valor en claro de un secreto. Solo reporta ubicación (`archivo`, `linea`, `commit`, `autor`, `fecha`) y una `huella` `SHA-256` truncada a 12 caracteres hexadecimales para correlacionar el mismo secreto repetido entre archivos o commits. La `huella` es un identificador de correlación, no una frontera de secreto: para secretos de baja entropía o máxima privacidad, usa `--sin-huella`. Redacta además credenciales embebidas en URLs (`https://***@host` y tokens en la query como `?token=` o `?access_token=`).
+- **Diseño *Zero-Leak* por defecto:** jamás almacena, imprime ni exporta el valor en claro de un secreto. Solo reporta ubicación (`archivo`, `linea`, `commit`, `autor`, `fecha`) y una `huella` de 12 caracteres hexadecimales (`HMAC-SHA256` con una clave aleatoria generada en cada ejecución) para correlacionar el mismo secreto repetido entre archivos o commits **dentro del mismo informe**. Como la clave cambia en cada corrida y nunca se guarda, la huella no permite confirmar contraseñas por diccionario ni correlacionar informes de corridas distintas. Para máxima privacidad, usa `--sin-huella`. Redacta además credenciales embebidas en URLs (`https://***@host` y tokens en la query como `?token=` o `?access_token=`).
 - **Subprocesos Git endurecidos y sin *deadlocks*:** desactiva hooks (`core.hooksPath`), `fsmonitor`, `sshCommand`, reemplazos de objetos (`--no-replace-objects`), prompts interactivos, `pager`/`gpg`/firma (`log.showSignature=false`), y red (`protocol.allow=never` en local; `protocol.ext.allow=never`, `timeout` de 180 s y `ssh -o BatchMode=yes` al clonar URLs). Sanea variables de entorno peligrosas (`GIT_DIR`, `GIT_SSH_COMMAND`, `GIT_EXTERNAL_DIFF`…) y fija `GIT_CONFIG_NOSYSTEM=1`. No fuerza `safe.directory=*`: un error de propiedad devuelve código `3`. Drena `stderr` en hilos dedicados para evitar bloqueos de tuberías en repositorios de gran volumen.
 - **Piping limpio (`stdout`/`stderr`) y CSV seguro para Excel:** cuando exportas con `--json -` o `--csv -`, la carga estructurada va a `stdout` y el resumen humano pasa automáticamente a `stderr` para no romper tuberías (`| jq`). La exportación CSV neutraliza *CSV Formula Injection* anteponiendo `'` a celdas que comiencen con `=`, `+`, `-`, `@`, `\t` o `\r`.
 
@@ -220,7 +220,7 @@ jobs:
 ```text
 sanigit [-h] [--solo-actual] [--staged] [--umbral {low,medium,high,critical}]
         [--json JSON] [--csv CSV] [--max-mb MAX_MB] [--excluir PATRON]
-        [--fallar-si-omitidos] [--sin-huella] [--version]
+        [--fallar-si-omitidos] [--permitir-omitidos] [--sin-huella] [--version]
         objetivo
 ```
 
@@ -232,10 +232,11 @@ sanigit [-h] [--solo-actual] [--staged] [--umbral {low,medium,high,critical}]
 | `--umbral` | `low` | Gravedad mínima (`low`, `medium`, `high`, `critical`) que se imprime, se exporta y activa el código de salida `1`. |
 | `--json RUTA` | — | Escribe el informe filtrado por `--umbral` en JSON UTF-8. Si `RUTA` es `-`, escribe el JSON en `stdout` y envía el reporte humano a `stderr`. |
 | `--csv RUTA` | — | Escribe los hallazgos filtrados por `--umbral` en CSV (`utf-8-sig` en disco para compatibilidad con Excel, sanitizado contra *Formula Injection*). Si `RUTA` es `-`, escribe en `stdout` y redirige el texto humano a `stderr`. |
-| `--max-mb FLOAT` | `5` | Tamaño máximo en MB para inspeccionar el contenido de un archivo o blob (`> 0`). Los archivos mayores se registran en `omitidos_por_tamano` pero siguen evaluándose por nombre/ruta. |
-| `--excluir PATRON` | `[]` | Excluye rutas que coincidan con el patrón (`fnmatch`, repetible; `--excluir tests` excluye `tests` y `tests/*`). |
-| `--fallar-si-omitidos` | `False` | Devuelve código `1` si algún archivo quedó sin revisar por dentro por superar `--max-mb`, en lugar de pasar en silencio. |
-| `--sin-huella` | `False` | Omite la huella `SHA-256` de cada secreto en la salida (más privacidad; impide correlacionar el mismo secreto en varias ubicaciones). |
+| `--max-mb FLOAT` | `5` | Tamaño máximo en MB para inspeccionar el contenido de un archivo o blob (`> 0`). Los archivos mayores se registran en `omitidos_por_tamano`, siguen evaluándose por nombre/ruta y **hacen que la ejecución termine con código `1`** (evita evasión por tamaño) salvo que uses `--permitir-omitidos`. |
+| `--excluir PATRON` | `[]` | Excluye rutas que coincidan con el patrón (`fnmatch`, repetible). Un patrón sin `/` aplica en cualquier nivel como en `.gitignore` (`--excluir fixtures` excluye `fixtures/`, `src/fixtures/`…); con `/` se ancla a la raíz (`tests/*`). En Windows y macOS no distingue mayúsculas. |
+| `--fallar-si-omitidos` | `True` | Ya es el comportamiento por defecto; se conserva por compatibilidad con scripts existentes. |
+| `--permitir-omitidos` | `False` | No falla por archivos sin revisar por dentro (más de `--max-mb`); solo los reporta. Úsalo a conciencia. |
+| `--sin-huella` | `False` | Omite la huella (`HMAC-SHA256` con clave por ejecución) de cada secreto en la salida (más privacidad; impide correlacionar el mismo secreto en varias ubicaciones). |
 | `--version` | — | Muestra la versión (`sanigit 1.0.2`) y termina con código `0`. |
 | `-h`, `--help` | — | Muestra la ayuda del CLI y termina con código `0`. |
 
@@ -280,9 +281,9 @@ $ sanigit . --umbral high --json - | jq '{herramienta, resumen, primer_hallazgo:
 | Código | Constante | Condición |
 | :---: | --- | --- |
 | `0` | `SALIDA_LIMPIA` | Auditoría completada sin hallazgos con gravedad igual o superior a `--umbral` (o ejecución de `--help` / `--version`). |
-| `1` | `SALIDA_HALLAZGOS` | Se detectó al menos un hallazgo con gravedad igual o superior a `--umbral`. |
-| `2` | `SALIDA_USO` | Error de uso o argumentos inválidos (carpeta inexistente, `--max-mb <= 0`, `--umbral` inválido o `--json -` junto con `--csv -`). |
-| `3` | `SALIDA_FALLA` | Falla de Git (`git` ausente en `PATH`, repositorio corrupto, error de permisos/propiedad, fallo de red al clonar una URL). |
+| `1` | `SALIDA_HALLAZGOS` | Se detectó al menos un hallazgo con gravedad igual o superior a `--umbral`, o algún archivo quedó sin revisar por dentro por superar `--max-mb` (salvo `--permitir-omitidos`). |
+| `2` | `SALIDA_USO` | Error de uso o argumentos inválidos (carpeta inexistente, `--max-mb <= 0`, `--umbral` inválido, `--json -` junto con `--csv -`, o `--fallar-si-omitidos` junto con `--permitir-omitidos`). |
+| `3` | `SALIDA_FALLA` | Falla de Git (`git` ausente en `PATH`, repositorio corrupto, error de permisos/propiedad, fallo de red al clonar una URL) o de sistema (por ejemplo, no se pudo escribir `--json`/`--csv` en la ruta indicada). |
 
 ---
 

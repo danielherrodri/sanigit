@@ -636,10 +636,22 @@ class TestOmitidosH09(unittest.TestCase):
             carpeta.mkdir()
             (carpeta / "grande.bin").write_bytes(b"x" * 100)  # > 1 byte de umbral
 
+            # Por defecto ya NO pasa en silencio: un archivo omitido por tamaño hace fallar con 1.
+            buf0, err0 = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf0), redirect_stderr(err0):
+                codigo_defecto = va.main([str(carpeta), "--max-mb", "0.000001"])
+            self.assertEqual(codigo_defecto, va.SALIDA_HALLAZGOS)
+            self.assertIn("superan --max-mb", buf0.getvalue())
+
             buf1, err1 = io.StringIO(), io.StringIO()
             with redirect_stdout(buf1), redirect_stderr(err1):
-                codigo_sin = va.main([str(carpeta), "--max-mb", "0.000001"])
+                codigo_sin = va.main([str(carpeta), "--max-mb", "0.000001", "--permitir-omitidos"])
             self.assertEqual(codigo_sin, va.SALIDA_LIMPIA)
+            self.assertIn("--permitir-omitidos", buf1.getvalue())
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                codigo_uso = va.main([str(carpeta), "--fallar-si-omitidos", "--permitir-omitidos"])
+            self.assertEqual(codigo_uso, va.SALIDA_USO)
 
             buf2, err2 = io.StringIO(), io.StringIO()
             with redirect_stdout(buf2), redirect_stderr(err2):
@@ -733,6 +745,225 @@ class TestOcultarYHeadSinCommitsH13(unittest.TestCase):
             (repo / "a.txt").write_text("hola\n", encoding="utf-8")
             informe = va.auditar(str(repo), historial=True)
             self.assertGreaterEqual(informe.archivos_revisados, 1)
+
+
+class TestRegresionClavesConPrefijoN1(unittest.TestCase):
+    VALOR = "Xk9" + "mP2vQ7wL4z"
+
+    def _generica(self, linea: str, ruta: str = "app.py") -> list:
+        res = va.escanear_contenido((linea + "\n").encode("utf-8"), ruta)
+        return [h for h in res if h["categoria"] == va.GENERICA]
+
+    def test_claves_sin_comillas_con_prefijo(self) -> None:
+        claves = [
+            "db_" + "password",
+            "my" + "ApiKey",
+            "config." + "api_token",
+            "stripe_" + "secret",
+            "client_" + "secret",
+            "DB_" + "PASSWORD",
+            "pass" + "word",
+            "self.aws_" + "access_key",
+        ]
+        for clave in claves:
+            for sep in (" = ", ": ", "="):
+                with self.subTest(clave=clave, sep=sep):
+                    linea = f'{clave}{sep}"{self.VALOR}"'
+                    self.assertTrue(self._generica(linea), f"no detectó {linea!r}")
+        # Comillas simples y objetos JS/TS
+        self.assertTrue(self._generica("const client_" + "secret = '" + self.VALOR + "';", "app.ts"))
+        self.assertTrue(self._generica("{ client_" + "secret: \"" + self.VALOR + "\" }", "app.js"))
+
+    def test_respeta_sufijos_no_secretos(self) -> None:
+        for clave in ("db_password_" + "error", "myApiKey" + "Url", "api_token." + "timeout", "client_secret-" + "label"):
+            with self.subTest(clave=clave):
+                self.assertEqual(self._generica(f'{clave} = "{self.VALOR}"'), [])
+
+    def test_sin_redos_en_entradas_largas(self) -> None:
+        import time
+
+        entradas = [
+            "a." * 32768,
+            "a-" * 32768,
+            "a_" * 32768,
+            "a" * 65536,
+            "password" * 8192,
+            ("db_" + "password.") * 7000,
+            '"' + "a." * 32768,
+            "x " * 32768,
+        ]
+        for entrada in entradas:
+            datos = entrada.encode("utf-8")
+            with self.subTest(prefijo=entrada[:12], largo=len(datos)):
+                inicio = time.perf_counter()
+                va.escanear_contenido(datos, ".env")
+                va.escanear_contenido(datos, "app.py")
+                duracion = time.perf_counter() - inicio
+                self.assertLess(duracion, 1.0, f"{duracion:.2f}s: posible ReDoS")
+
+
+class TestHuellaHmacM8(unittest.TestCase):
+    def test_huella_no_es_sha256_sin_sal_y_es_estable_en_la_corrida(self) -> None:
+        import hashlib
+
+        valor = b"hunter2hunter2"
+        self.assertEqual(va.huella(valor), va.huella(valor))
+        self.assertEqual(len(va.huella(valor)), 12)
+        self.assertNotEqual(va.huella(valor), hashlib.sha256(valor).hexdigest()[:12])
+        self.assertNotEqual(va.huella(valor), va.huella(b"otro-valor-123"))
+
+    def test_huella_cambia_entre_corridas(self) -> None:
+        codigo = "import sanigit; print(sanigit.huella(b'hunter2hunter2'))"
+        carpeta = str(Path(va.__file__).resolve().parent)
+        salidas = {
+            subprocess.run([sys.executable, "-c", codigo], cwd=carpeta, capture_output=True, text=True, check=True).stdout
+            for _ in range(2)
+        }
+        self.assertEqual(len(salidas), 2)
+
+
+class TestDistBuildFueraDeGitM3(unittest.TestCase):
+    def test_dist_y_build_se_revisan_fuera_de_git(self) -> None:
+        token = _crear_token_github()
+        clave_front = "VITE_" + "OPENAI_API_KEY"
+        with tempfile.TemporaryDirectory() as tmp:
+            carpeta = Path(tmp) / "web"
+            (carpeta / "dist" / "assets").mkdir(parents=True)
+            (carpeta / "build").mkdir()
+            (carpeta / "dist" / "assets" / "index.js").write_text(
+                f'const e={{{clave_front}:"sk-{"aB1cD2eF3g" * 4}"}};\n', encoding="utf-8"
+            )
+            (carpeta / "build" / "main.js").write_text(f'var t="{token}";\n', encoding="utf-8")
+            informe = va.auditar(str(carpeta), historial=False)
+            archivos = {h.archivo for h in informe.hallazgos}
+            self.assertIn("dist/assets/index.js", archivos)
+            self.assertIn("build/main.js", archivos)
+            self.assertTrue(any(h.categoria == "github_token" for h in informe.hallazgos))
+
+
+class TestReferenciaM4(unittest.TestCase):
+    CLAVE = "DB_" + "PASSWORD"
+
+    def _res(self, valor: str) -> list:
+        return va.escanear_contenido(f'{self.CLAVE}="{valor}"\n'.encode("utf-8"), ".env")
+
+    def test_contrasenas_reales_no_se_descartan(self) -> None:
+        for valor in ("$Tr0ngPassw0rd9", "Passw0rd(12345)", "{Xk9#mP2!vQ7}", "p@ss{w0rd}!x9Z", "$9aB!c7dE"):
+            with self.subTest(valor=valor):
+                self.assertTrue(self._res(valor), f"descartó la contraseña real {valor!r}")
+
+    def test_referencias_inequivocas_se_descartan(self) -> None:
+        for valor in (
+            "$" + "{DB_SECRET_KEY}",
+            "$DB_PASSWORD_PROD",
+            "$db_password_prod",
+            "%DB_PASSWORD%",
+            "{env:DB_PASSWORD}",
+            "{db_password}",
+            "os.environ[DB_PASS]",
+            "getenv(DB_PASSWORD)",
+            "{{ secrets.API_KEY }}",
+        ):
+            with self.subTest(valor=valor):
+                self.assertEqual(self._res(valor), [])
+        sq = va.escanear_contenido(b"password = 'env(\"DB_PASSWORD\")'\n", "app.py")
+        self.assertEqual([h for h in sq if h["categoria"] == va.GENERICA], [])
+
+
+class TestSalidasConRutaInvalidaB1(unittest.TestCase):
+    def test_json_y_csv_en_ruta_inexistente_devuelven_3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            carpeta = Path(tmp) / "c"
+            carpeta.mkdir()
+            (carpeta / "a.txt").write_text("hola\n", encoding="utf-8")
+            for opcion in ("--json", "--csv"):
+                with self.subTest(opcion=opcion):
+                    err = io.StringIO()
+                    with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                        codigo = va.main([str(carpeta), opcion, str(Path(tmp) / "no" / "existe" / "x.out")])
+                    self.assertEqual(codigo, va.SALIDA_FALLA)
+                    self.assertIn("No pude escribir el informe", err.getvalue())
+
+
+class TestBordesMenores(unittest.TestCase):
+    def test_ocultar_url_con_barra_en_contrasena(self) -> None:
+        self.assertEqual(va.ocultar_credenciales_url("https://user:pa/ss@host/repo"), "https://***@host/repo")
+        self.assertEqual(va.ocultar_credenciales_url("https://tok3n@host/repo.git"), "https://***@host/repo.git")
+        self.assertEqual(va.ocultar_credenciales_url("https://host/a@b"), "https://host/a@b")
+
+    def test_escapa_c1_bidi_y_objetivo(self) -> None:
+        h = va.Hallazgo("high", "github_token", "github-token", "a\x9b31m\u202eb.txt", linea=1)
+        informe = va.Informe(objetivo="repo\x1b[2J\u2066x", generado="x", hallazgos=[h])
+        buf = io.StringIO()
+        va.imprimir(informe, "low", archivo=buf)
+        salida = buf.getvalue()
+        for crudo in ("\x9b", "\u202e", "\x1b", "\u2066"):
+            self.assertNotIn(crudo, salida)
+        for escapado in ("\\x9b", "\\u202e", "\\x1b", "\\u2066"):
+            self.assertIn(escapado, salida)
+
+    def test_falsos_positivos_de_ruta(self) -> None:
+        for ruta in ("certs/cacert.pem", "server.pub.pem", ".env.template", ".env.production.example", ".env.sample"):
+            with self.subTest(ruta=ruta):
+                self.assertEqual(va.clasificar_ruta(ruta), [])
+        self.assertTrue(va.clasificar_ruta("privkey.pem"))
+        self.assertTrue(va.clasificar_ruta(".env.production"))
+        self.assertTrue(va.clasificar_ruta("slides.key"))  # sin contenido no se puede descartar
+
+    def test_keynote_zip_no_es_llave(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            carpeta = Path(tmp) / "c"
+            carpeta.mkdir()
+            (carpeta / "slides.key").write_bytes(b"PK\x03\x04" + b"\x00" * 64)
+            (carpeta / "server.key").write_text("no es zip\n", encoding="utf-8")
+            informe = va.auditar(str(carpeta), historial=False)
+            archivos = {h.archivo for h in informe.hallazgos}
+            self.assertNotIn("slides.key", archivos)
+            self.assertIn("server.key", archivos)
+
+    @unittest.skipIf(sys.platform.startswith(("win", "darwin")), "nombres no UTF-8 solo en Linux")
+    def test_nombres_no_utf8_en_carpeta_y_staged(self) -> None:
+        token = _crear_token_github()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo")
+            nombre = os.fsdecode(b"conf\xff.py")
+            (repo / nombre).write_text(f'T="{token}"\n', encoding="utf-8")
+            informe = va.auditar(str(repo), historial=False)
+            self.assertTrue(any(h.categoria == "github_token" for h in informe.hallazgos))
+            json.dumps(informe.como_dict(), ensure_ascii=False).encode("utf-8")
+
+            _ejecutar_git(repo, "add", "-A")
+            staged = va.auditar(str(repo), staged=True)
+            self.assertTrue(any(h.categoria == "github_token" and h.lugar == "staged" for h in staged.hallazgos))
+
+    def test_borrar_directorio_sin_permisos(self) -> None:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root ignora permisos")
+        tmp = Path(tempfile.mkdtemp())
+        sub = tmp / "objetos" / "ab"
+        sub.mkdir(parents=True)
+        (sub / "obj").write_text("x", encoding="utf-8")
+        os.chmod(sub / "obj", 0o400)
+        os.chmod(sub, 0o500)
+        try:
+            va._borrar(tmp)
+            self.assertFalse(tmp.exists())
+        finally:
+            if tmp.exists():
+                for raiz, dirs, _ in os.walk(tmp):
+                    for d in dirs:
+                        os.chmod(os.path.join(raiz, d), 0o700)
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_excluir_en_cualquier_nivel(self) -> None:
+        patrones = va._normalizar_exclusiones(["fixtures", "*.min.js"])
+        self.assertTrue(va._ruta_excluida("fixtures/a.py", patrones))
+        self.assertTrue(va._ruta_excluida("src/fixtures/a.py", patrones))
+        self.assertTrue(va._ruta_excluida("web/app.min.js", patrones))
+        self.assertFalse(va._ruta_excluida("src/fixture.py", patrones))
+        anclado = va._normalizar_exclusiones(["tests/*"])
+        self.assertFalse(va._ruta_excluida("src/tests/a.py", anclado))
+        self.assertTrue(va._ruta_excluida("tests/a.py", anclado))
 
 
 if __name__ == "__main__":
