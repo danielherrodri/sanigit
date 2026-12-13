@@ -856,14 +856,17 @@ class Hallazgo:
     fecha: Optional[str] = None
     huella: Optional[str] = None
     detector: str = "contenido"  # contenido o ruta
+    _solo_en_head: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
     def descripcion(self) -> str:
         return DESCRIPCION_CATEGORIA.get(self.categoria, self.categoria)
 
-
-def _clave_hallazgo(h: Hallazgo) -> Tuple[str, str, str, str, Optional[str], Optional[int]]:
-    return (h.detector, h.archivo, h.categoria, h.regla, h.huella, h.linea)
+    def como_dict(self) -> Dict:
+        fila = asdict(self)
+        del fila["_solo_en_head"]
+        fila["descripcion"] = self.descripcion
+        return fila
 
 
 @dataclass
@@ -875,9 +878,6 @@ class Informe:
     versiones_historial: int = 0
     omitidos_grandes: List[str] = field(default_factory=list)
     avisos: List[str] = field(default_factory=list)
-    _solo_en_head: Set[Tuple[str, str, str, str, Optional[str], Optional[int]]] = field(
-        default_factory=set, repr=False, compare=False
-    )
 
     def conteo(self) -> Dict[str, int]:
         cuenta = {g: 0 for g in reversed(GRAVEDADES)}
@@ -895,7 +895,7 @@ class Informe:
             "versiones_historial": self.versiones_historial,
             "omitidos_por_tamano": self.omitidos_grandes,
             "avisos": self.avisos,
-            "hallazgos": [{**asdict(h), "descripcion": h.descripcion} for h in self.hallazgos],
+            "hallazgos": [h.como_dict() for h in self.hallazgos],
         }
 
 
@@ -953,6 +953,7 @@ def _entorno_git(*, sin_red: bool = True) -> Dict[str, str]:
     entorno["GIT_CONFIG_NOSYSTEM"] = "1"
     if sin_red:
         entorno["GIT_NO_LAZY_FETCH"] = "1"
+        entorno["GIT_OPTIONAL_LOCKS"] = "0"
     return entorno
 
 
@@ -981,15 +982,20 @@ def _argumentos_git_local(repo: Path) -> List[str]:
     ]
 
 
-def _git(repo: Path, *args: str, entrada: Optional[bytes] = None, aceptados=(0,)) -> bytes:
+def _git(
+    repo: Path, *args: str, entrada: Optional[bytes] = None, aceptados=(0,), indice: Optional[Path] = None
+) -> bytes:
     _verificar_git()
     comando = [*_argumentos_git_local(repo), *args]
+    entorno = _entorno_git(sin_red=True)
+    if indice is not None:
+        entorno["GIT_INDEX_FILE"] = str(indice)
     resultado = subprocess.run(
         comando,
         input=entrada,
         capture_output=True,
         check=False,
-        env=_entorno_git(sin_red=True),
+        env=entorno,
     )
     if resultado.returncode not in aceptados:
         lineas = resultado.stderr.decode("utf-8", "replace").strip().splitlines()
@@ -1187,27 +1193,24 @@ def _leer_blobs(repo: Path, ids: List[str]) -> Iterator[Tuple[str, bytes]]:
     assert salida is not None
     completo = False
     try:
-        for _ in ids:
-            linea_cabecera = salida.readline()
-            if not linea_cabecera:
-                break
-            cabecera = linea_cabecera.split()
-            if len(cabecera) < 3 or not cabecera[2].isdigit():
-                continue
+        for objeto in ids:
+            cabecera = salida.readline().split()
+            if len(cabecera) != 3 or cabecera[:2] != [objeto.encode("ascii"), b"blob"] or not cabecera[2].isdigit():
+                raise FallaGit("Git no pudo entregar el objeto solicitado. Auditoría incompleta.")
             tamano = int(cabecera[2])
             contenido = salida.read(tamano)
-            salida.read(1)  # salto de línea final
-            yield cabecera[0].decode("ascii", "replace"), contenido
+            if len(contenido) != tamano or salida.read(1) != b"\n":
+                raise FallaGit("Git entregó un objeto incompleto.")
+            yield objeto, contenido
         completo = True
     finally:
-        try:
-            if proceso.stdin:
-                proceso.stdin.close()
-        except OSError:
-            pass
         salida.close()
         _terminar_proceso(proceso, completo=completo)
         hilo.join(timeout=5)
+        if proceso.stdin and not proceso.stdin.closed:
+            proceso.stdin.close()
+    if proceso.returncode != 0:
+        raise FallaGit(f"git cat-file falló ({proceso.returncode}). Auditoría incompleta.")
 
 
 def _arbol_head(repo: Path, prefijo: str = "") -> Dict[str, str]:
@@ -1273,7 +1276,9 @@ def _tamanos_blobs_historial(repo: Path) -> Dict[str, int]:
         assert cat_file.stdout is not None
         for linea in cat_file.stdout:
             partes = linea.split()
-            if len(partes) == 3 and partes[1] == b"blob" and partes[2].isdigit():
+            if len(partes) != 3 or not partes[2].isdigit():
+                raise FallaGit("No pude comprobar un objeto del historial.")
+            if partes[1] == b"blob":
                 blobs[partes[0].decode("ascii", "replace")] = int(partes[2])
         completo = True
     finally:
@@ -1304,7 +1309,6 @@ class _IndiceHistorial:
     primer_commit_blob: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]]
     primer_commit_blob_ruta: Dict[Tuple[str, str], Tuple[Optional[str], Optional[str], Optional[str]]]
     orden_antiguedad_blob: Dict[str, int]
-    rutas_historicas: Set[str]
     primer_commit_ruta: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]]
 
 
@@ -1312,7 +1316,7 @@ def _indexar_historial(repo: Path, prefijo: str = "") -> _IndiceHistorial:
     """Recorre el historial en un solo proceso en streaming para mapear blobs, rutas y commits."""
     blobs = _tamanos_blobs_historial(repo)
     if not blobs:
-        return _IndiceHistorial({}, {}, {}, {}, {}, set(), {})
+        return _IndiceHistorial({}, {}, {}, {}, {}, {})
 
     proceso = subprocess.Popen(
         [
@@ -1337,7 +1341,6 @@ def _indexar_historial(repo: Path, prefijo: str = "") -> _IndiceHistorial:
     primer_commit_blob: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]] = {}
     primer_commit_blob_ruta: Dict[Tuple[str, str], Tuple[Optional[str], Optional[str], Optional[str]]] = {}
     orden_antiguedad_blob: Dict[str, int] = {}
-    rutas_historicas: Set[str] = set()
     primer_commit_ruta: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]] = {}
     commit_actual: Tuple[Optional[str], Optional[str], Optional[str]] = (None, None, None)
     indice_commit = 0
@@ -1375,10 +1378,8 @@ def _indexar_historial(repo: Path, prefijo: str = "") -> _IndiceHistorial:
                     primer_commit_blob[nuevo] = commit_actual
                     primer_commit_blob_ruta[(nuevo, ruta_rel)] = commit_actual
                     orden_antiguedad_blob[nuevo] = indice_commit
-                if estado.startswith(b"A"):
-                    rutas_historicas.add(ruta_rel)
-                    if clasificar_ruta(ruta_rel):
-                        primer_commit_ruta[ruta_rel] = commit_actual
+                if estado.startswith(b"A") and clasificar_ruta(ruta_rel):
+                    primer_commit_ruta[ruta_rel] = commit_actual
         completo = True
     finally:
         if proceso.stdout:
@@ -1404,7 +1405,6 @@ def _indexar_historial(repo: Path, prefijo: str = "") -> _IndiceHistorial:
         primer_commit_blob=primer_commit_blob,
         primer_commit_blob_ruta=primer_commit_blob_ruta,
         orden_antiguedad_blob=orden_antiguedad_blob,
-        rutas_historicas=rutas_historicas,
         primer_commit_ruta=primer_commit_ruta,
     )
 
@@ -1474,7 +1474,10 @@ def _hallazgos_de_contenido(datos: bytes, ruta: str, lugar: str, commit: Optiona
 
 
 def _archivos_de_carpeta(carpeta: Path) -> Iterator[str]:
-    for raiz, carpetas, archivos in os.walk(carpeta):
+    def propagar(error: OSError) -> None:
+        raise error
+
+    for raiz, carpetas, archivos in os.walk(carpeta, onerror=propagar):
         carpetas[:] = [c for c in carpetas if c not in CARPETAS_OMITIDAS]
         for nombre in archivos:
             yield Path(raiz, nombre).relative_to(carpeta).as_posix()
@@ -1510,18 +1513,20 @@ def auditar_carpeta(
             continue
         archivo = carpeta / ruta_fs
         try:
-            if not archivo.is_file() or archivo.is_symlink():
+            estado = archivo.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            # ls-files incluye rutas borradas localmente. Se revisan después en HEAD.
+            if usar_git:
                 continue
-            tamano = archivo.stat().st_size
-            rutas_revisadas.add(ruta)
-            if tamano > max_bytes:
-                _registrar_omitido_grande(informe, ruta)
-                informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "actual"))
-                continue
-            datos = archivo.read_bytes()
-        except OSError as error:
-            informe.avisos.append(f"No pude leer {ruta}: {error.strerror or error}")
+            raise
+        if not stat.S_ISREG(estado.st_mode):
             continue
+        rutas_revisadas.add(ruta)
+        if estado.st_size > max_bytes:
+            _registrar_omitido_grande(informe, ruta)
+            informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "actual"))
+            continue
+        datos = archivo.read_bytes()
         informe.archivos_revisados += 1
         hashes_archivo = _hashes_blob_git(datos)
         blobs_revisados.update(hashes_archivo)
@@ -1549,18 +1554,25 @@ def auditar_diferencias_head(
     if not arbol:
         return rutas_cubiertas, blobs_cubiertos
 
+    hallazgos_ruta_disco = {}
     for hallazgo in informe.hallazgos:
         if hallazgo.lugar != "actual" or hallazgo.archivo not in arbol:
             continue
+        objeto_head = arbol[hallazgo.archivo]
+        hashes = hashes_por_ruta.get(hallazgo.archivo, ()) if hashes_por_ruta is not None else blobs_disco
         if hallazgo.detector == "ruta":
+            hallazgos_ruta_disco[hallazgo.archivo, hallazgo.regla] = hallazgo
+        if objeto_head in hashes:
             hallazgo.commit = "HEAD"
-        elif hallazgo.detector == "contenido":
-            objeto_head = arbol[hallazgo.archivo]
-            hashes_ruta = hashes_por_ruta.get(hallazgo.archivo) if hashes_por_ruta is not None else None
-            if (hashes_ruta is not None and objeto_head in hashes_ruta) or (
-                hashes_ruta is None and objeto_head in blobs_disco
-            ):
-                hallazgo.commit = "HEAD"
+
+    def revisar_ruta_head(ruta: str, datos: Optional[bytes]) -> None:
+        for h in _hallazgos_de_ruta(ruta, "actual", commit="HEAD", datos=datos):
+            en_disco = hallazgos_ruta_disco.get((ruta, h.regla))
+            if en_disco:
+                en_disco.commit = "HEAD"
+            else:
+                h._solo_en_head = True
+                informe.hallazgos.append(h)
 
     pendientes_por_objeto: Dict[str, List[str]] = {}
     rutas_borradas_disco: Set[str] = set()
@@ -1569,9 +1581,6 @@ def auditar_diferencias_head(
             continue
         if ruta not in rutas_disco:
             rutas_borradas_disco.add(ruta)
-            for hallazgo_ruta in _hallazgos_de_ruta(ruta, "actual", commit="HEAD"):
-                informe.hallazgos.append(hallazgo_ruta)
-                informe._solo_en_head.add(_clave_hallazgo(hallazgo_ruta))
         rutas_cubiertas.add(ruta)
         coincide_en_disco = (
             objeto in hashes_por_ruta.get(ruta, ()) if hashes_por_ruta is not None else objeto in blobs_disco
@@ -1592,6 +1601,7 @@ def auditar_diferencias_head(
         blobs_cubiertos.add(objeto)
         if objeto in grandes:
             for ruta in rutas:
+                revisar_ruta_head(ruta, None)
                 etiqueta = ruta if ruta in rutas_borradas_disco else f"{ruta} (HEAD)"
                 _registrar_omitido_grande(informe, etiqueta)
         else:
@@ -1606,6 +1616,7 @@ def auditar_diferencias_head(
     vistos_contenido = set(hallazgos_disco_por_clave)
     for objeto, datos in _leer_blobs(repo, list(a_leer)):
         for ruta in a_leer.get(objeto, []):
+            revisar_ruta_head(ruta, datos)
             if ruta in rutas_borradas_disco:
                 informe.archivos_revisados += 1
             for hallazgo in _hallazgos_de_contenido(datos, ruta, "actual", commit="HEAD"):
@@ -1616,7 +1627,7 @@ def auditar_diferencias_head(
                 elif clave not in vistos_contenido:
                     vistos_contenido.add(clave)
                     informe.hallazgos.append(hallazgo)
-                    informe._solo_en_head.add(_clave_hallazgo(hallazgo))
+                    hallazgo._solo_en_head = True
     return rutas_cubiertas, blobs_cubiertos
 
 
@@ -1629,23 +1640,27 @@ def auditar_head(
     """Revisa la versión actual (HEAD) de un clon sin archivos de trabajo (bare o URL)."""
     arbol = _arbol_head(repo)
     arbol_filtrado = {r: obj for r, obj in arbol.items() if not _ruta_excluida(r, patrones_excluir)}
-    rutas_cubiertas = set(arbol_filtrado)
-    blobs_cubiertos = set(arbol_filtrado.values())
-    grandes = {
-        objeto for objeto, tamano in _tamanos(repo, list(blobs_cubiertos)).items() if tamano > max_bytes
-    }
+    _auditar_objetos(repo, informe, max_bytes, arbol_filtrado, "actual")
+    return set(arbol_filtrado), set(arbol_filtrado.values())
+
+
+def _auditar_objetos(repo: Path, informe: Informe, max_bytes: int, arbol: Dict[str, str], lugar: str) -> None:
+    """Lee cada blob una sola vez, tras comprobar su tamaño, y evalúa cada ruta por separado."""
+    commit = "HEAD" if lugar == "actual" else None
+    tamanos = _tamanos(repo, sorted(set(arbol.values())))
     por_objeto: Dict[str, List[str]] = {}
-    for ruta, objeto in sorted(arbol_filtrado.items()):
-        informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "actual", commit="HEAD"))
-        if objeto in grandes:
-            _registrar_omitido_grande(informe, ruta)
+    for ruta_fs, objeto in sorted(arbol.items()):
+        ruta = _ruta_visible(ruta_fs)
+        if tamanos[objeto] > max_bytes:
+            informe.hallazgos.extend(_hallazgos_de_ruta(ruta, lugar, commit))
+            _registrar_omitido_grande(informe, ruta if commit else f"{ruta} (staged)")
         else:
             por_objeto.setdefault(objeto, []).append(ruta)
     for objeto, datos in _leer_blobs(repo, list(por_objeto)):
-        for ruta in por_objeto.get(objeto, []):
+        for ruta in por_objeto[objeto]:
             informe.archivos_revisados += 1
-            informe.hallazgos.extend(_hallazgos_de_contenido(datos, ruta, "actual", commit="HEAD"))
-    return rutas_cubiertas, blobs_cubiertos
+            informe.hallazgos.extend(_hallazgos_de_ruta(ruta, lugar, commit, datos))
+            informe.hallazgos.extend(_hallazgos_de_contenido(datos, ruta, lugar, commit))
 
 
 def _tamanos(repo: Path, objetos: List[str]) -> Dict[str, int]:
@@ -1659,6 +1674,8 @@ def _tamanos(repo: Path, objetos: List[str]) -> Dict[str, int]:
         partes = fila.split()
         if len(partes) == 2 and partes[1].isdigit():
             tamanos[partes[0]] = int(partes[1])
+    if set(tamanos) != set(objetos):
+        raise FallaGit("No pude comprobar el tamaño de todos los objetos de Git.")
     return tamanos
 
 
@@ -1675,8 +1692,8 @@ def auditar_historial(
     max_commits_buscados: int = 300,
 ) -> None:
     """Revisa cada versión y ruta histórica en todas las ramas que no esté ya cubierta en la versión actual."""
+    arbol = _arbol_head(repo, prefijo=prefijo)
     if rutas_actuales is None or blobs_actuales is None:
-        arbol = _arbol_head(repo, prefijo=prefijo)
         arbol_filtrado = {r: obj for r, obj in arbol.items() if not _ruta_excluida(r, patrones_excluir)}
         if rutas_actuales is None:
             rutas_actuales = set(arbol_filtrado)
@@ -1686,28 +1703,38 @@ def auditar_historial(
     indice = _indexar_historial(repo, prefijo=prefijo)
     orden_minimo = ORDEN[umbral]
 
-    for ruta in sorted(indice.rutas_historicas - rutas_actuales):
-        if _ruta_excluida(ruta, patrones_excluir):
-            continue
-        de_ruta = [h for h in _hallazgos_de_ruta(ruta, "historial") if ORDEN[h.gravedad] >= orden_minimo]
-        if de_ruta:
-            commit, autor, fecha = indice.primer_commit_ruta.get(ruta, (None, None, None))
-            for hallazgo in de_ruta:
-                hallazgo.commit, hallazgo.autor, hallazgo.fecha = commit, autor, fecha
-            informe.hallazgos.extend(de_ruta)
+    # Solo las rutas ya confirmadas en HEAD cubren la exposición de un nombre sensible.
+    rutas_vistas = {h.archivo for h in informe.hallazgos if h.detector == "ruta" and h.commit == "HEAD"}
+
+    def revisar_ruta_historica(ruta: str, objeto: str, datos: Optional[bytes]) -> None:
+        if ruta in rutas_vistas or ruta not in indice.primer_commit_ruta:
+            return
+        for h in _hallazgos_de_ruta(ruta, "historial", datos=datos):
+            if ORDEN[h.gravedad] < orden_minimo:
+                continue
+            origen = indice.primer_commit_ruta[ruta]
+            if ruta.casefold().endswith(".key"):
+                origen = indice.primer_commit_blob_ruta.get((objeto, ruta), origen)
+            h.commit, h.autor, h.fecha = origen
+            informe.hallazgos.append(h)
+            rutas_vistas.add(ruta)
 
     rutas_validas_por_blob: Dict[str, List[str]] = {}
     pendientes: List[str] = []
     for objeto, tamano in indice.tamanos.items():
-        if objeto in blobs_actuales:
-            continue
-        rutas_validas = sorted(r for r in indice.rutas_por_blob.get(objeto, ()) if not _ruta_excluida(r, patrones_excluir))
+        # Un mismo blob puede activar reglas distintas según su ruta. Una copia sin
+        # commit tampoco sustituye la evidencia de que se publicó en el pasado.
+        rutas_validas = sorted(
+            r for r in indice.rutas_por_blob.get(objeto, ())
+            if not (objeto in blobs_actuales and r in rutas_actuales and arbol.get(r) == objeto)
+            and not _ruta_excluida(r, patrones_excluir)
+        )
         if not rutas_validas:
             continue
         if tamano > max_bytes:
             for ruta in rutas_validas:
-                if ruta != "(ruta desconocida)":
-                    _registrar_omitido_grande(informe, f"{ruta} (historial)")
+                revisar_ruta_historica(ruta, objeto, None)
+                _registrar_omitido_grande(informe, f"{ruta} (historial)")
             continue
         rutas_validas_por_blob[objeto] = rutas_validas
         pendientes.append(objeto)
@@ -1717,7 +1744,8 @@ def auditar_historial(
     informe.versiones_historial = len(pendientes)
 
     vistos_contenido = {
-        (h.archivo, h.categoria, h.huella) for h in informe.hallazgos if h.detector == "contenido"
+        (h.archivo, h.categoria, h.huella) for h in informe.hallazgos
+        if h.detector == "contenido" and h.commit == "HEAD"
     }
     busquedas_respaldo = 0
     truncado_respaldo = False
@@ -1725,6 +1753,7 @@ def auditar_historial(
         rutas_objeto = rutas_validas_por_blob[objeto]
         hallazgos_blob: List[Hallazgo] = []
         for ruta in rutas_objeto:
+            revisar_ruta_historica(ruta, objeto, datos)
             for hallazgo in _hallazgos_de_contenido(datos, ruta, "historial"):
                 if ORDEN[hallazgo.gravedad] < orden_minimo:
                     continue
@@ -1788,20 +1817,19 @@ def _avisar_gitignore(contenido: Optional[str], informe: Informe) -> None:
         informe.avisos.append(".gitignore no cubre .env: conviene añadir «.env» y «.env.*» con «!.env.example».")
 
 
-def revisar_gitignore(carpeta: Path, informe: Informe) -> None:
+def revisar_gitignore(carpeta: Path, informe: Informe, max_bytes: Optional[int] = None) -> None:
     """Avisa si .gitignore en disco no existe o no cubre «.env»."""
     gitignore = carpeta / ".gitignore"
-    if not gitignore.is_file():
+    if gitignore.is_symlink() or not gitignore.is_file():
         _avisar_gitignore(None, informe)
         return
-    try:
-        contenido = gitignore.read_text("utf-8", "replace")
-    except OSError:
+    if max_bytes is not None and gitignore.stat().st_size > max_bytes:
         return
+    contenido = gitignore.read_text("utf-8", "replace")
     _avisar_gitignore(contenido, informe)
 
 
-def revisar_gitignore_head(repo: Path, informe: Informe) -> None:
+def revisar_gitignore_head(repo: Path, informe: Informe, max_bytes: Optional[int] = None) -> None:
     """Avisa si HEAD en un clon bare o remoto no tiene .gitignore o no cubre «.env»."""
     arbol = _arbol_head(repo)
     if not arbol:
@@ -1810,9 +1838,26 @@ def revisar_gitignore_head(repo: Path, informe: Informe) -> None:
     if objeto is None:
         _avisar_gitignore(None, informe)
         return
+    if max_bytes is not None and _tamanos(repo, [objeto])[objeto] > max_bytes:
+        return
     for _, datos in _leer_blobs(repo, [objeto]):
         _avisar_gitignore(datos.decode("utf-8", "replace"), informe)
-        break
+
+
+def _indice_del_commit(repo: Path) -> Optional[Path]:
+    """En pre-commit, Git prepara un índice temporal para -a y commits parciales."""
+    valor = os.environ.get("GIT_INDEX_FILE")
+    if not valor:
+        return None
+    directorio = Path(os.fsdecode(_git(repo, "rev-parse", "--absolute-git-dir").rstrip(b"\n"))).resolve()
+    indice = Path(valor)
+    if indice.parent.resolve() != directorio or indice.is_symlink():
+        raise FallaGit("El índice indicado no pertenece al repositorio que se está auditando.")
+    if indice.name == "index":
+        return None
+    if not re.fullmatch(r"(?:index|next-index-[0-9]+)\.lock", indice.name) or not indice.is_file():
+        raise FallaGit("No pude validar el índice temporal del commit.")
+    return directorio / indice.name
 
 
 def auditar_staged(
@@ -1823,32 +1868,27 @@ def auditar_staged(
 ) -> Set[str]:
     """Revisa el contenido del índice (git add) para detectar secretos ya agregados aunque
     hayan sido limpiados del disco. Devuelve las rutas revisadas en el índice."""
-    try:
-        salida = _git(repo, "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR")
-    except FallaGit:
-        return set()
-    rutas_fs = sorted({_ruta_bytes_a_texto(r) for r in salida.split(b"\0") if r})
-    rutas: Set[str] = set()
-    for ruta_fs in rutas_fs:
-        ruta = _ruta_visible(ruta_fs)
-        if _ruta_excluida(ruta, patrones_excluir):
+    # Una instantánea de nombres e identificadores. Sin renames, cada alta tiene una sola ruta.
+    salida = _git(
+        repo, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--diff-filter=AMTU",
+        indice=_indice_del_commit(repo),
+    )
+    entradas = iter(salida.split(b"\0"))
+    arbol: Dict[str, str] = {}
+    for meta in entradas:
+        if not meta:
             continue
-        rutas.add(ruta)
-        try:
-            # «:ruta» se pasa a git con los bytes originales (surrogateescape), aunque no sean UTF-8.
-            datos = _git(repo, "show", ":" + ruta_fs)
-        except FallaGit:
-            informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "staged"))
-            informe.avisos.append(f"No pude leer el contenido staged de {ruta}.")
+        campos = meta.split()
+        nombre = next(entradas, None)
+        if len(campos) != 5 or not nombre or campos[4] == b"U":
+            raise FallaGit("No pude leer el índice de Git. Comprueba si hay conflictos sin resolver.")
+        if campos[1] == b"160000":  # Gitlink de un submódulo, no es un blob.
             continue
-        if len(datos) > max_bytes:
-            informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "staged"))
-            _registrar_omitido_grande(informe, f"{ruta} (staged)")
-            continue
-        informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "staged", datos=datos))
-        informe.archivos_revisados += 1
-        informe.hallazgos.extend(_hallazgos_de_contenido(datos, ruta, "staged"))
-    return rutas
+        ruta = _ruta_bytes_a_texto(nombre)
+        if not _ruta_excluida(_ruta_visible(ruta), patrones_excluir):
+            arbol[ruta] = campos[3].decode("ascii")
+    _auditar_objetos(repo, informe, max_bytes, arbol, "staged")
+    return {_ruta_visible(ruta) for ruta in arbol}
 
 
 def auditar(
@@ -1864,7 +1904,7 @@ def auditar(
     """Audita una carpeta local o una URL de git. Es la función principal para usar desde otro script."""
     if umbral not in ORDEN:
         raise ValueError(f"Umbral desconocido: {umbral}. Usa uno de {', '.join(GRAVEDADES)}.")
-    if max_mb <= 0:
+    if not math.isfinite(max_mb * 1024 * 1024) or max_mb <= 0:
         raise ValueError("El tamaño máximo (--max-mb) debe ser mayor que 0.")
 
     informe = Informe(
@@ -1882,7 +1922,7 @@ def auditar(
         try:
             repo = clonar(objetivo, temporal / "repo.git")
             rutas_act, blobs_act = auditar_head(repo, informe, max_bytes, patrones_excluir)
-            revisar_gitignore_head(repo, informe)
+            revisar_gitignore_head(repo, informe, max_bytes)
             if historial:
                 auditar_historial(
                     repo,
@@ -1910,7 +1950,7 @@ def auditar(
             es_bare, raiz_repo, prefijo = _contexto_repo_local(carpeta)
             if es_bare:
                 rutas_act, blobs_act = auditar_head(carpeta, informe, max_bytes, patrones_excluir)
-                revisar_gitignore_head(carpeta, informe)
+                revisar_gitignore_head(carpeta, informe, max_bytes)
             else:
                 hashes_por_ruta: Dict[str, Set[str]] = {}
                 rutas_disco, blobs_disco = auditar_carpeta(
@@ -1931,7 +1971,7 @@ def auditar(
                     prefijo=prefijo,
                     hashes_por_ruta=hashes_por_ruta,
                 )
-                revisar_gitignore(raiz_repo, informe)
+                revisar_gitignore(raiz_repo, informe, max_bytes)
             if historial:
                 auditar_historial(
                     carpeta,
@@ -2037,7 +2077,7 @@ def imprimir(informe: Informe, umbral: str, limite: int = 200, *, archivo: Optio
         lugar = _escapar_control(hallazgo.archivo) + (f":{hallazgo.linea}" if hallazgo.linea else "")
         partes = [f"[{NOMBRE_GRAVEDAD[hallazgo.gravedad]}]", _escapar_control(hallazgo.descripcion), "·", lugar]
         if hallazgo.lugar == "historial":
-            partes.append("· solo en historial")
+            partes.append("· en historial")
             if hallazgo.commit:
                 autor = _escapar_control(hallazgo.autor or "")
                 fecha = _escapar_control(hallazgo.fecha or "")
@@ -2045,7 +2085,7 @@ def imprimir(informe: Informe, umbral: str, limite: int = 200, *, archivo: Optio
         elif hallazgo.lugar == "staged":
             partes.append("· en el índice (staged, sin commit)")
         elif hallazgo.commit == "HEAD":
-            if _clave_hallazgo(hallazgo) in informe._solo_en_head:
+            if hallazgo._solo_en_head:
                 partes.append("· confirmado en HEAD (modificado o borrado en disco sin commit)")
             else:
                 partes.append("· confirmado en HEAD")
@@ -2075,6 +2115,27 @@ def imprimir(informe: Informe, umbral: str, limite: int = 200, *, archivo: Optio
         print("rótalo (cámbialo en el proveedor) aunque ya lo hayas quitado de tus archivos locales.", file=salida)
 
 
+def _destino_informe(ruta: Union[Path, str]) -> Path:
+    destino = Path(ruta)
+    if os.path.lexists(destino):
+        raise FileExistsError(f"Ya existe {destino}. Elige un archivo nuevo.")
+    padre = destino.parent.resolve(strict=True)
+    if not padre.is_dir():
+        raise NotADirectoryError(str(padre))
+    # También cubre alias de directorio y los repositorios bare sin carpeta .git.
+    for carpeta in (padre, *padre.parents):
+        if carpeta.name.casefold() == ".git" or (
+            (carpeta / "HEAD").is_file() and (carpeta / "objects").is_dir() and (carpeta / "refs").is_dir()
+        ):
+            raise PermissionError("El informe debe guardarse fuera de los metadatos de Git.")
+    return padre / destino.name
+
+
+def _error_informe(error: Exception) -> int:
+    print(f"No pude escribir el informe: {_escapar_control(str(error))}", file=sys.stderr)
+    return SALIDA_FALLA
+
+
 def escribir_json(informe: Informe, ruta: Union[Path, str], umbral: str = "low") -> None:
     filtrado = Informe(
         objetivo=informe.objetivo,
@@ -2089,7 +2150,9 @@ def escribir_json(informe: Informe, ruta: Union[Path, str], umbral: str = "low")
     if str(ruta) == "-":
         sys.stdout.write(contenido + "\n")
     else:
-        Path(ruta).write_text(contenido, encoding="utf-8")
+        # Creación exclusiva incluso si el destino aparece después de validar la ruta.
+        with _destino_informe(ruta).open("x", encoding="utf-8") as archivo:
+            archivo.write(contenido)
 
 
 def escribir_csv(informe: Informe, ruta: Union[Path, str], umbral: str = "low") -> None:
@@ -2114,7 +2177,7 @@ def escribir_csv(informe: Informe, ruta: Union[Path, str], umbral: str = "low") 
         escritor.writeheader()
         for hallazgo in informe.hallazgos:
             if ORDEN[hallazgo.gravedad] >= ORDEN[umbral]:
-                fila = {**asdict(hallazgo), "descripcion": hallazgo.descripcion}
+                fila = hallazgo.como_dict()
                 escritor.writerow({clave: _sanitizar_celda_csv(valor) for clave, valor in fila.items()})
 
     if str(ruta) == "-":
@@ -2123,7 +2186,7 @@ def escribir_csv(informe: Informe, ruta: Union[Path, str], umbral: str = "low") 
         sys.stdout.write(buffer.getvalue())
     else:
         # utf-8-sig para que Excel en Windows muestre bien los acentos.
-        with Path(ruta).open("w", newline="", encoding="utf-8-sig") as archivo:
+        with _destino_informe(ruta).open("x", newline="", encoding="utf-8-sig") as archivo:
             volcar(archivo)
 
 
@@ -2150,9 +2213,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         choices=GRAVEDADES,
         help="Gravedad mínima que se muestra, se exporta y hace salir con código 1 (por defecto low).",
     )
-    parser.add_argument("--json", type=Path, help="Guarda el informe en JSON respetando --umbral (usa '-' para stdout).")
+    parser.add_argument("--json", type=Path, help="Crea un JSON nuevo respetando --umbral (usa '-' para stdout).")
     parser.add_argument(
-        "--csv", type=Path, help="Guarda los hallazgos en CSV (se abre en Excel) respetando --umbral (usa '-' para stdout)."
+        "--csv", type=Path, help="Crea un CSV nuevo para Excel respetando --umbral (usa '-' para stdout)."
     )
     parser.add_argument(
         "--max-mb",
@@ -2197,6 +2260,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("No se puede usar '-' simultáneamente en --json y --csv.", file=sys.stderr)
         return SALIDA_USO
     try:
+        destinos = [_destino_informe(r) for r in (args.json, args.csv) if r and str(r) != "-"]
+    except (OSError, RuntimeError) as error:
+        return _error_informe(error)
+    if len(set(destinos)) != len(destinos):
+        print("--json y --csv requieren archivos distintos.", file=sys.stderr)
+        return SALIDA_USO
+    try:
         informe = auditar(
             args.objetivo,
             historial=not args.solo_actual,
@@ -2207,13 +2277,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             sin_huella=args.sin_huella,
         )
     except ValueError as error:
-        print(error, file=sys.stderr)
+        print(_escapar_control(str(error)), file=sys.stderr)
         return SALIDA_USO
     except FallaGit as error:
-        print(error, file=sys.stderr)
+        print(_escapar_control(str(error)), file=sys.stderr)
         return SALIDA_FALLA
     except (OSError, OverflowError) as error:
-        print(f"Error de sistema o numérico: {error}", file=sys.stderr)
+        print(f"Error de sistema o numérico: {_escapar_control(str(error))}", file=sys.stderr)
         return SALIDA_FALLA
     salida_a_stdout = (args.json is not None and str(args.json) == "-") or (
         args.csv is not None and str(args.csv) == "-"
@@ -2229,9 +2299,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             escribir_csv(informe, args.csv, args.umbral)
             if str(args.csv) != "-":
                 print("Hallazgos CSV: " + _escapar_control(str(args.csv)), file=destino_humano)
-    except OSError as error:
-        print(f"No pude escribir el informe: {error}", file=sys.stderr)
-        return SALIDA_FALLA
+    except (OSError, RuntimeError) as error:
+        return _error_informe(error)
     hay = any(ORDEN[h.gravedad] >= ORDEN[args.umbral] for h in informe.hallazgos)
     if informe.omitidos_grandes:
         lista = ", ".join(_escapar_control(r) for r in informe.omitidos_grandes[:5])
