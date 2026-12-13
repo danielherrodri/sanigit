@@ -943,8 +943,8 @@ class TestBordesMenores(unittest.TestCase):
         sub = tmp / "objetos" / "ab"
         sub.mkdir(parents=True)
         (sub / "obj").write_text("x", encoding="utf-8")
-        os.chmod(sub / "obj", 0o444)
-        os.chmod(sub, 0o555)
+        os.chmod(sub / "obj", 0o400)
+        os.chmod(sub, 0o500)
         try:
             va._borrar(tmp)
             self.assertFalse(tmp.exists())
@@ -952,7 +952,7 @@ class TestBordesMenores(unittest.TestCase):
             if tmp.exists():
                 for raiz, dirs, _ in os.walk(tmp):
                     for d in dirs:
-                        os.chmod(os.path.join(raiz, d), 0o755)
+                        os.chmod(os.path.join(raiz, d), 0o700)
                 shutil.rmtree(tmp, ignore_errors=True)
 
     def test_excluir_en_cualquier_nivel(self) -> None:
