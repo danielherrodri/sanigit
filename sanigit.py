@@ -21,6 +21,8 @@ Ejemplos:
     python sanigit.py . --solo-actual --umbral high
     python sanigit.py carpeta --csv hallazgos.csv
     python sanigit.py . --excluir "tests/*" --excluir "*/fixtures/*"
+    python sanigit.py . --escribir-baseline sanigit-baseline.json
+    python sanigit.py . --baseline sanigit-baseline.json
 
 Códigos de salida: 0 sin hallazgos desde el umbral, 1 con hallazgos (o archivos sin revisar por --max-mb),
 2 error de uso, 3 falla de git o de sistema.
@@ -55,6 +57,10 @@ GRAVEDADES = ("low", "medium", "high", "critical")
 ORDEN = {nombre: posicion for posicion, nombre in enumerate(GRAVEDADES)}
 NOMBRE_GRAVEDAD = {"critical": "CRÍTICA", "high": "ALTA", "medium": "MEDIA", "low": "BAJA"}
 MAX_MB_POR_DEFECTO = 5
+# Marca de supresión en línea: se descartan los hallazgos de cualquier línea de texto que la contenga.
+MARCA_IGNORAR = b"sanigit:ignore"
+# Versión del formato del archivo de baseline (--escribir-baseline / --baseline).
+VERSION_BASELINE = 1
 # dist/ y build/ NO se omiten: ahí terminan los bundles de frontend con secretos incrustados.
 CARPETAS_OMITIDAS = {".git", "node_modules", ".venv", "venv", ".tox", ".mypy_cache"}
 
@@ -569,8 +575,41 @@ def huella(valor: bytes) -> str:
     return hmac.new(_CLAVE_HUELLA, valor, hashlib.sha256).hexdigest()[:12]
 
 
-def escanear_contenido(datos: bytes, ruta: str = "") -> List[Dict]:
-    """Busca secretos en un contenido. Devuelve línea, categoría, gravedad, regla y huella; nunca el valor."""
+def _id_base(sal: str, secreto: bytes, archivo: str, regla: str) -> str:
+    """Identificador estable para el baseline: HMAC-SHA256 con la sal del baseline sobre secreto + archivo + regla.
+
+    Es determinista con la misma sal (así se reconoce el mismo hallazgo en otra ejecución) y no permite recuperar
+    el secreto. Cada campo va precedido de su longitud para que no haya ambigüedad entre ellos.
+    """
+    h = hmac.new(bytes.fromhex(sal), digestmod=hashlib.sha256)
+    for campo in (secreto, archivo.encode("utf-8", "surrogatepass"), regla.encode("utf-8")):
+        h.update(len(campo).to_bytes(8, "big") + campo)
+    return h.hexdigest()[:12]
+
+
+def _lineas_con_marca(datos: bytes) -> Set[int]:
+    """Números de línea (desde 1) donde aparece «sanigit:ignore». Recorre el contenido una sola vez."""
+    lineas: Set[int] = set()
+    pos = datos.find(MARCA_IGNORAR)
+    linea, posicion = 1, 0
+    while pos != -1:
+        linea += datos.count(b"\n", posicion, pos)
+        posicion = pos
+        lineas.add(linea)
+        pos = datos.find(MARCA_IGNORAR, pos + 1)
+    return lineas
+
+
+def escanear_contenido(datos: bytes, ruta: str = "", sal: Optional[str] = None) -> List[Dict]:
+    """Busca secretos en un contenido. Devuelve línea, categoría, gravedad, regla y huella; nunca el valor.
+
+    Con ``sal`` añade ``id``: identificador estable para el baseline (ver ``_id_base``).
+    """
+    return _escanear(datos, ruta, sal)[0]
+
+
+def _escanear(datos: bytes, ruta: str, sal: Optional[str]) -> Tuple[List[Dict], int]:
+    """Como escanear_contenido, pero devuelve también cuántos hallazgos suprimió «sanigit:ignore»."""
     datos = _normalizar_unicode(datos)
     binario = es_binario(datos)
     config = es_config(ruta)
@@ -592,7 +631,10 @@ def escanear_contenido(datos: bytes, ruta: str = "") -> List[Dict]:
             clave = (coincidencia.start(), regla.categoria, huella_secreto)
             previo = encontrados.get(clave)
             if previo is None or ORDEN[regla.gravedad] > ORDEN[previo["gravedad"]]:
-                encontrados[clave] = {"regla": regla.id, "gravedad": regla.gravedad, "huella": huella_secreto}
+                nuevo: Dict = {"regla": regla.id, "gravedad": regla.gravedad, "huella": huella_secreto}
+                if sal is not None:
+                    nuevo["id"] = _id_base(sal, secreto, ruta, regla.id)
+                encontrados[clave] = nuevo
     filas: Dict[Tuple[Optional[int], str, str], Dict] = {}
     linea, posicion = 1, 0
     for (inicio, categoria, huella_secreto), datos_regla in sorted(encontrados.items()):
@@ -606,14 +648,20 @@ def escanear_contenido(datos: bytes, ruta: str = "") -> List[Dict]:
     # En una misma línea, una categoría concreta describe mejor que la genérica, y service_account_key cubre private_key.
     lineas_concretas = {lin for (lin, cat, _) in filas if cat != GENERICA}
     lineas_cuenta_servicio = {lin for (lin, cat, _) in filas if cat == "service_account_key"}
+    # «sanigit:ignore» en la línea del hallazgo lo descarta (solo en texto; en binarios no aplica).
+    marcadas = set() if binario else _lineas_con_marca(datos)
     resultado: List[Dict] = []
+    suprimidos = 0
     for (lin, cat, _), fila in filas.items():
         if cat == GENERICA and lin in lineas_concretas:
             continue
         if cat == "private_key" and lin is not None and lin in lineas_cuenta_servicio:
             continue
+        if lin is not None and lin in marcadas:
+            suprimidos += 1
+            continue
         resultado.append(fila)
-    return resultado
+    return resultado, suprimidos
 
 
 # ---------------------------------------------------------------------------
@@ -913,6 +961,8 @@ class Hallazgo:
     fecha: Optional[str] = None
     huella: Optional[str] = None
     detector: str = "contenido"  # contenido o ruta
+    # Identificador estable para el baseline. Es interno: no se exporta en JSON ni CSV.
+    ident_base: Optional[str] = field(default=None, repr=False, compare=False)
 
     @property
     def descripcion(self) -> str:
@@ -921,6 +971,14 @@ class Hallazgo:
 
 def _clave_hallazgo(h: Hallazgo) -> Tuple[str, str, str, str, Optional[str], Optional[int]]:
     return (h.detector, h.archivo, h.categoria, h.regla, h.huella, h.linea)
+
+
+# Campos internos de Hallazgo que no forman parte del informe exportado.
+_CAMPOS_INTERNOS = ("ident_base",)
+
+
+def _publico(hallazgo: "Hallazgo") -> Dict:
+    return {k: v for k, v in asdict(hallazgo).items() if k not in _CAMPOS_INTERNOS}
 
 
 @dataclass
@@ -932,6 +990,10 @@ class Informe:
     versiones_historial: int = 0
     omitidos_grandes: List[str] = field(default_factory=list)
     avisos: List[str] = field(default_factory=list)
+    suprimidos: int = 0  # ocurrencias descartadas por «sanigit:ignore» (antes de filtrar por umbral/excluir)
+    ignorados_baseline: int = 0  # hallazgos omitidos porque su id figura en el baseline
+    entradas_baseline: List[Dict] = field(default_factory=list, repr=False, compare=False)
+    _sal: Optional[str] = field(default=None, repr=False, compare=False)
     _solo_en_head: Set[Tuple[str, str, str, str, Optional[str], Optional[int]]] = field(
         default_factory=set, repr=False, compare=False
     )
@@ -952,7 +1014,9 @@ class Informe:
             "versiones_historial": self.versiones_historial,
             "omitidos_por_tamano": self.omitidos_grandes,
             "avisos": self.avisos,
-            "hallazgos": [{**asdict(h), "descripcion": h.descripcion} for h in self.hallazgos],
+            "suprimidos": self.suprimidos,
+            "ignorados_baseline": self.ignorados_baseline,
+            "hallazgos": [{**_publico(h), "descripcion": h.descripcion} for h in self.hallazgos],
         }
 
 
@@ -1514,7 +1578,11 @@ def _hallazgos_de_ruta(
     return hallazgos
 
 
-def _hallazgos_de_contenido(datos: bytes, ruta: str, lugar: str, commit: Optional[str] = None) -> List[Hallazgo]:
+def _hallazgos_de_contenido(
+    informe: Informe, datos: bytes, ruta: str, lugar: str, commit: Optional[str] = None
+) -> List[Hallazgo]:
+    filas, suprimidos = _escanear(datos, ruta, informe._sal)
+    informe.suprimidos += suprimidos
     return [
         Hallazgo(
             f["gravedad"],
@@ -1525,8 +1593,9 @@ def _hallazgos_de_contenido(datos: bytes, ruta: str, lugar: str, commit: Optiona
             lugar=lugar,
             commit=commit,
             huella=f["huella"],
+            ident_base=f.get("id"),
         )
-        for f in escanear_contenido(datos, ruta)
+        for f in filas
     ]
 
 
@@ -1585,7 +1654,7 @@ def auditar_carpeta(
         if hashes_por_ruta is not None:
             hashes_por_ruta[ruta] = hashes_archivo
         informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "actual", datos=datos))
-        informe.hallazgos.extend(_hallazgos_de_contenido(datos, ruta, "actual"))
+        informe.hallazgos.extend(_hallazgos_de_contenido(informe, datos, ruta, "actual"))
     return rutas_revisadas, blobs_revisados
 
 
@@ -1665,7 +1734,7 @@ def auditar_diferencias_head(
         for ruta in a_leer.get(objeto, []):
             if ruta in rutas_borradas_disco:
                 informe.archivos_revisados += 1
-            for hallazgo in _hallazgos_de_contenido(datos, ruta, "actual", commit="HEAD"):
+            for hallazgo in _hallazgos_de_contenido(informe, datos, ruta, "actual", commit="HEAD"):
                 clave = (hallazgo.archivo, hallazgo.categoria, hallazgo.huella)
                 if clave in hallazgos_disco_por_clave:
                     for existente in hallazgos_disco_por_clave[clave]:
@@ -1701,7 +1770,7 @@ def auditar_head(
     for objeto, datos in _leer_blobs(repo, list(por_objeto)):
         for ruta in por_objeto.get(objeto, []):
             informe.archivos_revisados += 1
-            informe.hallazgos.extend(_hallazgos_de_contenido(datos, ruta, "actual", commit="HEAD"))
+            informe.hallazgos.extend(_hallazgos_de_contenido(informe, datos, ruta, "actual", commit="HEAD"))
     return rutas_cubiertas, blobs_cubiertos
 
 
@@ -1782,7 +1851,7 @@ def auditar_historial(
         rutas_objeto = rutas_validas_por_blob[objeto]
         hallazgos_blob: List[Hallazgo] = []
         for ruta in rutas_objeto:
-            for hallazgo in _hallazgos_de_contenido(datos, ruta, "historial"):
+            for hallazgo in _hallazgos_de_contenido(informe, datos, ruta, "historial"):
                 if ORDEN[hallazgo.gravedad] < orden_minimo:
                     continue
                 clave = (hallazgo.archivo, hallazgo.categoria, hallazgo.huella)
@@ -1904,7 +1973,7 @@ def auditar_staged(
             continue
         informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "staged", datos=datos))
         informe.archivos_revisados += 1
-        informe.hallazgos.extend(_hallazgos_de_contenido(datos, ruta, "staged"))
+        informe.hallazgos.extend(_hallazgos_de_contenido(informe, datos, ruta, "staged"))
     return rutas
 
 
@@ -1917,16 +1986,25 @@ def auditar(
     umbral: str = "low",
     staged: bool = False,
     sin_huella: bool = False,
+    ids_baseline: Optional[Set[str]] = None,
+    sal: Optional[str] = None,
 ) -> Informe:
-    """Audita una carpeta local o una URL de git. Es la función principal para usar desde otro script."""
+    """Audita una carpeta local o una URL de git. Es la función principal para usar desde otro script.
+
+    ``sal`` activa los identificadores estables del baseline (ver ``Informe.entradas_baseline``);
+    ``ids_baseline`` omite los hallazgos cuyo id figure en el baseline (requiere ``sal``).
+    """
     if umbral not in ORDEN:
         raise ValueError(f"Umbral desconocido: {umbral}. Usa uno de {', '.join(GRAVEDADES)}.")
     if max_mb <= 0:
         raise ValueError("El tamaño máximo (--max-mb) debe ser mayor que 0.")
+    if ids_baseline and sal is None:
+        raise ValueError("Para usar un baseline hace falta su sal.")
 
     informe = Informe(
         objetivo=ocultar_credenciales_url(objetivo),
         generado=datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        _sal=sal,
     )
     max_bytes = int(max_mb * 1024 * 1024)
     patrones_excluir = _normalizar_exclusiones(excluir)
@@ -2011,10 +2089,78 @@ def auditar(
         if ORDEN[h.gravedad] >= orden_minimo and not _ruta_excluida(h.archivo, patrones_excluir)
     ]
     informe.hallazgos.sort(key=lambda h: (-ORDEN[h.gravedad], h.lugar != "actual", h.archivo, h.linea or 0))
+    if sal is not None:
+        for h in informe.hallazgos:
+            if h.detector == "ruta":
+                h.ident_base = _id_base(sal, b"", h.archivo, h.regla)
+        # Se calcula antes de quitar lo ya conocido: un baseline nuevo recoge todo lo que se reporta.
+        informe.entradas_baseline = _entradas_baseline(informe.hallazgos)
+    if ids_baseline:
+        antes = len(informe.hallazgos)
+        informe.hallazgos = [h for h in informe.hallazgos if h.ident_base not in ids_baseline]
+        informe.ignorados_baseline = antes - len(informe.hallazgos)
     if sin_huella:
         for h in informe.hallazgos:
             h.huella = None
     return informe
+
+
+def _entradas_baseline(hallazgos: List[Hallazgo]) -> List[Dict]:
+    vistas: Set[Tuple[str, str, str, str]] = set()
+    entradas: List[Dict] = []
+    for h in hallazgos:
+        if h.ident_base is None:
+            continue
+        clave = (h.archivo, h.regla, h.categoria, h.ident_base)
+        if clave in vistas:
+            continue
+        vistas.add(clave)
+        entradas.append({"archivo": h.archivo, "regla": h.regla, "categoria": h.categoria, "id": h.ident_base})
+    entradas.sort(key=lambda e: (e["archivo"], e["regla"], e["categoria"], e["id"]))
+    return entradas
+
+
+_RE_SAL_BASELINE = re.compile(r"[0-9a-f]{32}(?:[0-9a-f]{2})*")
+_RE_ID_BASELINE = re.compile(r"[0-9a-f]{12}")
+
+
+def cargar_baseline(ruta: Union[Path, str]) -> Tuple[str, Set[str]]:
+    """Lee un baseline y devuelve (sal, ids). Lanza ValueError con un mensaje legible si no es válido."""
+    nombre = _escapar_control(str(ruta))
+    try:
+        texto = Path(ruta).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise ValueError(f"No existe el baseline: {nombre}") from None
+    except (OSError, UnicodeDecodeError) as error:
+        raise ValueError(f"No pude leer el baseline {nombre}: {error}") from None
+    try:
+        datos = json.loads(texto)
+    except ValueError:
+        raise ValueError(f"El baseline {nombre} no es JSON válido.") from None
+    invalido = f"El baseline {nombre} no es válido: se esperaba un JSON de sanigit con version {VERSION_BASELINE}."
+    version = datos.get("version") if isinstance(datos, dict) else None
+    if type(version) is not int or version != VERSION_BASELINE:
+        raise ValueError(invalido)
+    sal = datos.get("sal")
+    entradas = datos.get("entradas")
+    if not isinstance(sal, str) or not _RE_SAL_BASELINE.fullmatch(sal) or not isinstance(entradas, list):
+        raise ValueError(invalido)
+    ids: Set[str] = set()
+    for entrada in entradas:
+        if not isinstance(entrada, dict) or not all(
+            isinstance(entrada.get(campo), str) for campo in ("archivo", "regla", "categoria", "id")
+        ):
+            raise ValueError(invalido)
+        if not _RE_ID_BASELINE.fullmatch(entrada["id"]):
+            raise ValueError(invalido)
+        ids.add(entrada["id"])
+    return sal, ids
+
+
+def escribir_baseline(informe: Informe, ruta: Union[Path, str], sal: str) -> None:
+    """Guarda las huellas estables de los hallazgos reportados. Nunca contiene el valor de un secreto."""
+    contenido = {"version": VERSION_BASELINE, "sal": sal, "entradas": informe.entradas_baseline}
+    Path(ruta).write_text(json.dumps(contenido, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def _borrar(carpeta: Path) -> None:
@@ -2141,6 +2287,8 @@ def escribir_json(informe: Informe, ruta: Union[Path, str], umbral: str = "low")
         versiones_historial=informe.versiones_historial,
         omitidos_grandes=informe.omitidos_grandes,
         avisos=informe.avisos,
+        suprimidos=informe.suprimidos,
+        ignorados_baseline=informe.ignorados_baseline,
     )
     contenido = json.dumps(filtrado.como_dict(), ensure_ascii=False, indent=2)
     if str(ruta) == "-":
@@ -2171,7 +2319,7 @@ def escribir_csv(informe: Informe, ruta: Union[Path, str], umbral: str = "low") 
         escritor.writeheader()
         for hallazgo in informe.hallazgos:
             if ORDEN[hallazgo.gravedad] >= ORDEN[umbral]:
-                fila = {**asdict(hallazgo), "descripcion": hallazgo.descripcion}
+                fila = {**_publico(hallazgo), "descripcion": hallazgo.descripcion}
                 escritor.writerow({clave: _sanitizar_celda_csv(valor) for clave, valor in fila.items()})
 
     if str(ruta) == "-":
@@ -2242,6 +2390,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="No incluye la huella (HMAC-SHA256 truncado con clave por ejecución) de cada secreto en la salida "
         "(más privacidad; impide correlacionar el mismo secreto entre varias ubicaciones).",
     )
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        metavar="ARCHIVO.json",
+        help="Omite los hallazgos ya registrados en este baseline (creado con --escribir-baseline). "
+        "Solo cuentan los nuevos para el código de salida.",
+    )
+    parser.add_argument(
+        "--escribir-baseline",
+        type=Path,
+        metavar="ARCHIVO.json",
+        help="Guarda los hallazgos reportados como baseline: huellas estables con sal aleatoria, sin valores de secretos.",
+    )
     parser.add_argument("--version", action="version", version="sanigit " + VERSION)
     try:
         args = parser.parse_args(argv)
@@ -2253,6 +2414,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.json and args.csv and str(args.json) == "-" and str(args.csv) == "-":
         print("No se puede usar '-' simultáneamente en --json y --csv.", file=sys.stderr)
         return SALIDA_USO
+    sal, ids = None, None
+    if args.baseline is not None:
+        try:
+            sal, ids = cargar_baseline(args.baseline)
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return SALIDA_USO
+    if args.escribir_baseline is not None and sal is None:
+        sal = os.urandom(16).hex()
     try:
         informe = auditar(
             args.objetivo,
@@ -2262,6 +2432,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             umbral=args.umbral,
             staged=args.staged,
             sin_huella=args.sin_huella,
+            ids_baseline=ids,
+            sal=sal,
         )
     except ValueError as error:
         print(error, file=sys.stderr)
@@ -2277,6 +2449,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     destino_humano = sys.stderr if salida_a_stdout else sys.stdout
     imprimir(informe, args.umbral, archivo=destino_humano)
+    if informe.suprimidos:
+        print(
+            f"Suprimidas {informe.suprimidos} ocurrencia(s) con «sanigit:ignore» (no cuentan para el código de salida).",
+            file=destino_humano,
+        )
+    if args.baseline is not None:
+        print(
+            f"Ignorados por baseline: {informe.ignorados_baseline} hallazgo(s) ya registrados en "
+            f"{_escapar_control(str(args.baseline))}.",
+            file=destino_humano,
+        )
     try:
         if args.json:
             escribir_json(informe, args.json, args.umbral)
@@ -2286,6 +2469,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             escribir_csv(informe, args.csv, args.umbral)
             if str(args.csv) != "-":
                 print("Hallazgos CSV: " + _escapar_control(str(args.csv)), file=destino_humano)
+        if args.escribir_baseline:
+            escribir_baseline(informe, args.escribir_baseline, sal)
+            print(
+                f"Baseline escrita: {_escapar_control(str(args.escribir_baseline))} "
+                f"({len(informe.entradas_baseline)} entrada(s))",
+                file=destino_humano,
+            )
     except OSError as error:
         print(f"No pude escribir el informe: {error}", file=sys.stderr)
         return SALIDA_FALLA
