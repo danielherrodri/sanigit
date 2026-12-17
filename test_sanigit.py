@@ -24,6 +24,12 @@ from unittest import mock
 import sanigit as va
 
 
+# Desactiva el mantenimiento automático de git: un `git commit` lanza en segundo plano
+# `git maintenance run --auto --detach`, que crea y borra objects/maintenance.lock
+# mientras el test copia .git (carrera en macOS). Con esto no hay procesos en background.
+_GIT_SIN_MANTENIMIENTO = ("-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "gc.autoDetach=false")
+
+
 def _ejecutar_git(repo: Path, *args: str, env_extra: dict[str, str] | None = None) -> str:
     env = {
         **os.environ,
@@ -35,7 +41,7 @@ def _ejecutar_git(repo: Path, *args: str, env_extra: dict[str, str] | None = Non
     if env_extra:
         env.update(env_extra)
     res = subprocess.run(
-        ["git", "-C", str(repo), *args],
+        ["git", "-C", str(repo), *_GIT_SIN_MANTENIMIENTO, *args],
         capture_output=True,
         text=True,
         check=True,
