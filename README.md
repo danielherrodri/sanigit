@@ -122,12 +122,18 @@ Las reglas marcadas con **Binario** también inspeccionan archivos binarios/comp
 | **CRÍTICA** | `npm-token` | `npm_token` | Tokens de publicación/acceso de npm (`npm_...`) | Sí |
 | **CRÍTICA** | `pypi-token` | `pypi_token` | Macaroons de API de PyPI (`pypi-AgEIcHlwaS5vcmc...`) | Sí |
 | **CRÍTICA** | `jfrog-artifactory` | `jfrog_artifactory` | Llaves de JFrog Artifactory (`AKCp...`) | Sí |
+| **CRÍTICA** | `gitlab-token` | `gitlab_token` | Tokens de acceso personal de GitLab (`glpat-` + 20 caracteres; entropía ≥ 3.0) | Sí |
+| **CRÍTICA** | `digitalocean-token` | `digitalocean_token` | Tokens de DigitalOcean (`dop_v1_`, `doo_v1_`, `dor_v1_` + 64 hexadecimales; entropía ≥ 3.0) | Sí |
+| **CRÍTICA** | `shopify-token` | `shopify_token` | Tokens de Shopify (`shpat_`, `shpca_`, `shppa_`, `shpss_` + 32 hexadecimales; entropía ≥ 3.0) | Sí |
+| **CRÍTICA** | `azure-storage-key` | `azure_storage_key` | Llaves de cuenta de Azure Storage en `AccountKey=` o `SharedAccessKey=` (base64 de ~88 caracteres; entropía ≥ 3.5) | No |
 | **CRÍTICA** | `connection-password` | `database_credential` | Contraseñas en URIs (`postgres`/`postgresql`, `mysql`, `mariadb`, `mssql`, `sqlserver`, `oracle`, `cockroachdb`, `clickhouse` + drivers `+asyncpg`/etc., `mongodb`/`+srv`, `redis`/`rediss`, `amqp`/`amqps`, Artifactory) | No |
 | **CRÍTICA** | `frontend-bundle-secret` | `frontend_bundle_secret` | Asignación con valor literal secreto en variables públicas de frontend (`VITE_`, `NEXT_PUBLIC_`, `EXPO_PUBLIC_`, `NUXT_PUBLIC_`, `PUBLIC_`) | No |
 | **ALTA** | `aws-access-key-id` | `aws_access_key` | IDs de acceso AWS `AKIA...` / `ASIA...` (ignora llaves dummy `...EXAMPLE`) | Sí |
 | **ALTA** | `frontend-bundle-secret-ref` | `frontend_bundle_secret` | Referencias `import.meta.env.*` / `process.env.*` a variables públicas con nombre de secreto | No |
 | **ALTA** | `slack-webhook` | `slack_token` | Webhooks entrantes `https://hooks.slack.com/services/...` | Sí |
 | **ALTA** | `jwt` | `jwt` | Tokens JWT firmados de 3 segmentos (`eyJ...`) | Sí |
+| **ALTA** | `twilio-api-key` | `twilio_key` | Llaves de API de Twilio (`SK` + 32 hexadecimales, con límites y entropía ≥ 3.0) | Sí |
+| **ALTA** | `mailgun-api-key` | `mailgun_key` | Llaves de API de Mailgun (`key-` + 32 hexadecimales, con límites y entropía ≥ 3.0) | Sí |
 | **MEDIA** | `assignment-env` / `assignment-config` / `assignment-quoted` | `generic_secret_assignment` | Asignaciones de `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN`, `API_KEY`, `CRYPTO_KEY`, `PRIVATE_KEY`, `ACCESS_KEY` con alta entropía o passphrases (`len ≥ 24`, `entropía ≥ 3.8`) | No |
 
 ### B. Reglas de ruta y archivos sensibles (`detector: "ruta"`)
@@ -220,7 +226,8 @@ jobs:
 ```text
 sanigit [-h] [--solo-actual] [--staged] [--umbral {low,medium,high,critical}]
         [--json JSON] [--csv CSV] [--max-mb MAX_MB] [--excluir PATRON]
-        [--fallar-si-omitidos] [--permitir-omitidos] [--sin-huella] [--version]
+        [--fallar-si-omitidos] [--permitir-omitidos] [--sin-huella]
+        [--baseline ARCHIVO.json] [--escribir-baseline ARCHIVO.json] [--version]
         objetivo
 ```
 
@@ -237,8 +244,27 @@ sanigit [-h] [--solo-actual] [--staged] [--umbral {low,medium,high,critical}]
 | `--fallar-si-omitidos` | `True` | Ya es el comportamiento por defecto; se conserva por compatibilidad con scripts existentes. |
 | `--permitir-omitidos` | `False` | No falla por archivos sin revisar por dentro (más de `--max-mb`); solo los reporta. Úsalo a conciencia. |
 | `--sin-huella` | `False` | Omite la huella (`HMAC-SHA256` con clave por ejecución) de cada secreto en la salida (más privacidad; impide correlacionar el mismo secreto en varias ubicaciones). |
+| `--baseline ARCHIVO.json` | — | Omite los hallazgos ya registrados en ese baseline (creado con `--escribir-baseline`). Solo los hallazgos **nuevos** aparecen en el informe y cuentan para el código de salida. Si el archivo no existe o no es un baseline válido, sale con código `2`. El resumen indica cuántos se ignoraron (`ignorados_baseline` en el JSON). |
+| `--escribir-baseline ARCHIVO.json` | — | Guarda los hallazgos reportados (tras `--umbral` y `--excluir`) como baseline. Cada entrada lleva un `id` estable: HMAC-SHA256 truncado con una sal aleatoria guardada en el propio archivo, sobre el valor del secreto + archivo + regla. El archivo **nunca contiene el valor de un secreto**. Puede combinarse con `--baseline` (reutiliza su sal). |
 | `--version` | — | Muestra la versión (`sanigit 1.0.2`) y termina con código `0`. |
 | `-h`, `--help` | — | Muestra la ayuda del CLI y termina con código `0`. |
+
+### Supresión en línea (`sanigit:ignore`) y baseline
+
+- **Supresión en línea:** si la línea de un hallazgo contiene el texto `sanigit:ignore` (distingue mayúsculas), ese hallazgo se descarta. Solo afecta a la línea que contiene la marca, en archivos de texto (no binarios), y aplica igual a disco, `HEAD`, `--staged` e historial. Las ocurrencias suprimidas se indican en el resumen y en el campo `suprimidos` del JSON; no aparecen en el informe ni cuentan para el código de salida.
+
+  ```python
+  fixture = cargar_fixture()  # sanigit:ignore  (esta línea no aparece en el informe)
+  ```
+
+- **Baseline:** úsalo para adoptar Sanigit en un repositorio con deudas conocidas sin que el CI falle por ellas:
+
+  ```console
+  $ sanigit . --escribir-baseline sanigit-baseline.json   # registra lo que hay hoy
+  $ sanigit . --baseline sanigit-baseline.json            # a partir de ahora solo falla con secretos nuevos
+  ```
+
+  Límites: la sal va dentro del archivo, así que el baseline no es un secreto. Con un secreto de baja entropía (p. ej. una contraseña corta), quien tenga el archivo puede probar candidatos offline. Trátalo como un artefacto interno y no lo subas a repositorios públicos. Los secretos aleatorios no son adivinables de esta forma.
 
 ### Piping a `jq` y esquema JSON real
 

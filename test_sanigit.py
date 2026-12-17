@@ -24,6 +24,12 @@ from unittest import mock
 import sanigit as va
 
 
+# Desactiva el mantenimiento automático de git: un `git commit` lanza en segundo plano
+# `git maintenance run --auto --detach`, que crea y borra objects/maintenance.lock
+# mientras el test copia .git (carrera en macOS). Con esto no hay procesos en background.
+_GIT_SIN_MANTENIMIENTO = ("-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "gc.autoDetach=false")
+
+
 def _ejecutar_git(repo: Path, *args: str, env_extra: dict[str, str] | None = None) -> str:
     env = {
         **os.environ,
@@ -35,7 +41,7 @@ def _ejecutar_git(repo: Path, *args: str, env_extra: dict[str, str] | None = Non
     if env_extra:
         env.update(env_extra)
     res = subprocess.run(
-        ["git", "-C", str(repo), *args],
+        ["git", "-C", str(repo), *_GIT_SIN_MANTENIMIENTO, *args],
         capture_output=True,
         text=True,
         check=True,
@@ -964,6 +970,207 @@ class TestBordesMenores(unittest.TestCase):
         anclado = va._normalizar_exclusiones(["tests/*"])
         self.assertFalse(va._ruta_excluida("src/tests/a.py", anclado))
         self.assertTrue(va._ruta_excluida("tests/a.py", anclado))
+
+
+# Valores aleatorios fijos (generados una vez, sin relación con credenciales reales).
+_GITLAB_VALOR = "AjcW-9lUHHGaN9RNl5lC"
+_DO_VALOR = "3aa7becbc2038f6634d07084e4f2394de761ec61abf6d84f35da467bd3cea33d"
+_SHOPIFY_VALOR = "C5D0d53B61e8Baeb2afC9Ee2B1e4a673"
+_AZURE_VALOR = (
+    "eqr+NebSZzaEk9GB0yOeHDgfy1r454BcXvSgABccubUF/FL/Pf03OBCjdzmnLB5sSptw3+cWaYd200QUUM2xog=="
+)
+_TWILIO_VALOR = "8e66d2ae4d6dcd7e07740fc7245fbd99"
+_MAILGUN_VALOR = "e85e306cf93351ea28786fa53f702885"
+
+
+def _detectados(texto: str, ruta: str = "app.py") -> list:
+    return va.escanear_contenido((texto + "\n").encode("utf-8"), ruta)
+
+
+class TestNuevasReglasProveedoresM14(unittest.TestCase):
+    def test_gitlab_positivo(self) -> None:
+        res = _detectados(_unir("glpat-", _GITLAB_VALOR))
+        self.assertTrue(any(h["regla"] == "gitlab-token" and h["gravedad"] == "critical" for h in res), res)
+
+    def test_gitlab_negativo_corto_o_placeholder(self) -> None:
+        self.assertEqual(_detectados(_unir("glpat-", _GITLAB_VALOR[:8])), [])
+        self.assertEqual(_detectados(_unir("glpat-", "A" * 20)), [])
+
+    def test_digitalocean_positivo_todos_los_prefijos(self) -> None:
+        for prefijo in ("dop_v1_", "doo_v1_", "dor_v1_"):
+            with self.subTest(prefijo=prefijo):
+                res = _detectados(_unir(prefijo, _DO_VALOR))
+                self.assertTrue(any(h["regla"] == "digitalocean-token" for h in res), res)
+
+    def test_digitalocean_negativo_corto_o_placeholder(self) -> None:
+        self.assertEqual(_detectados(_unir("dop_v1_", _DO_VALOR[:16])), [])
+        self.assertEqual(_detectados(_unir("dop_v1_", "0" * 64)), [])
+
+    def test_shopify_positivo_todos_los_prefijos(self) -> None:
+        for prefijo in ("shpat_", "shpca_", "shppa_", "shpss_"):
+            with self.subTest(prefijo=prefijo):
+                res = _detectados(_unir(prefijo, _SHOPIFY_VALOR))
+                self.assertTrue(any(h["regla"] == "shopify-token" for h in res), res)
+
+    def test_shopify_negativo_corto_o_placeholder(self) -> None:
+        self.assertEqual(_detectados(_unir("shpat_", _SHOPIFY_VALOR[:10])), [])
+        self.assertEqual(_detectados(_unir("shpat_", "a" * 32)), [])
+
+    def test_azure_storage_positivo_accountkey_y_sharedaccesskey(self) -> None:
+        for clave in ("AccountKey=", "SharedAccessKey="):
+            with self.subTest(clave=clave):
+                res = _detectados(_unir(clave, _AZURE_VALOR), "appsettings.json")
+                self.assertTrue(any(h["regla"] == "azure-storage-key" and h["gravedad"] == "critical" for h in res), res)
+
+    def test_azure_storage_negativo_corto_o_placeholder(self) -> None:
+        self.assertEqual(_detectados(_unir("AccountKey=", "abc123"), ".env"), [])
+        self.assertEqual(_detectados(_unir("AccountKey=", "A" * 88), ".env"), [])
+
+    def test_twilio_positivo(self) -> None:
+        res = _detectados(_unir("SK", _TWILIO_VALOR))
+        self.assertTrue(any(h["regla"] == "twilio-api-key" and h["gravedad"] == "high" for h in res), res)
+
+    def test_twilio_negativo_corto_placeholder_o_sin_limite(self) -> None:
+        self.assertEqual(_detectados(_unir("SK", _TWILIO_VALOR[:8])), [])
+        self.assertEqual(_detectados(_unir("SK", "0" * 32)), [])
+        # 33 caracteres hexadecimales: el lookahead impide tomar un identificador más largo.
+        self.assertEqual(_detectados(_unir("SK", _TWILIO_VALOR, "f")), [])
+
+    def test_mailgun_positivo(self) -> None:
+        res = _detectados(_unir("key-", _MAILGUN_VALOR))
+        self.assertTrue(any(h["regla"] == "mailgun-api-key" and h["gravedad"] == "high" for h in res), res)
+
+    def test_mailgun_negativo_corto_placeholder_o_con_prefijo_de_palabra(self) -> None:
+        self.assertEqual(_detectados(_unir("key-", _MAILGUN_VALOR[:8])), [])
+        self.assertEqual(_detectados(_unir("key-", "0" * 32)), [])
+        self.assertEqual(_detectados(_unir("monkey-", _MAILGUN_VALOR)), [])
+
+
+class TestIgnoreEnLineaYBaseline(unittest.TestCase):
+    def test_ignore_en_linea_suprime_solo_su_linea(self) -> None:
+        token_a = _crear_token_github()
+        token_b = _crear_token_github("zZ9yY8xX7")
+        contenido = f'A="{token_a}"  # sanigit:ignore\nB="{token_b}"\n'.encode("utf-8")
+        res = va.escanear_contenido(contenido, "app.py")
+        self.assertEqual([r["linea"] for r in res], [2])
+        filas, suprimidos = va._escanear(contenido, "app.py", None)
+        self.assertEqual(suprimidos, 1)
+        self.assertEqual([r["linea"] for r in filas], [2])
+
+        # La marca es sensible a mayúsculas: no suprime.
+        mayus = f'A="{token_a}"  # SANIGIT:IGNORE\n'.encode("utf-8")
+        self.assertEqual(len(va.escanear_contenido(mayus, "app.py")), 1)
+
+    def test_ignore_no_aplica_a_binarios(self) -> None:
+        aws = _crear_token_aws()
+        contenido = b"\x00\x01" + f"K={aws}  # sanigit:ignore\n".encode("utf-8")
+        filas, suprimidos = va._escanear(contenido, "datos.bin", None)
+        self.assertEqual(suprimidos, 0)
+        self.assertTrue(filas)
+
+    def test_ignore_en_historial_y_cli_cuenta_suprimidos(self) -> None:
+        token = _crear_token_github()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo")
+            (repo / "a.py").write_text(f'TOKEN="{token}"  # sanigit:ignore\n', encoding="utf-8")
+            _ejecutar_git(repo, "add", ".")
+            _ejecutar_git(repo, "commit", "-m", "init")
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            _ejecutar_git(repo, "add", ".")
+            _ejecutar_git(repo, "commit", "-m", "limpio")
+
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                codigo = va.main([str(repo), "--json", "-"])
+            self.assertEqual(codigo, va.SALIDA_LIMPIA)
+            datos = json.loads(buf_out.getvalue())
+            self.assertEqual(datos["hallazgos"], [])
+            self.assertGreaterEqual(datos["suprimidos"], 1)
+            self.assertIn("Suprimidas", buf_err.getvalue())
+
+    def test_baseline_escribir_leer_y_solo_reporta_nuevos(self) -> None:
+        token = _crear_token_github()
+        nuevo = _crear_token_github("zZ9yY8xX7")
+        with tempfile.TemporaryDirectory() as tmp:
+            raiz = Path(tmp)
+            repo = _init_repo(raiz / "repo")
+            (repo / "a.py").write_text(f'TOKEN="{token}"\n', encoding="utf-8")
+            # .env sin valores sensibles: detectado por ruta, debe entrar en el baseline igualmente.
+            (repo / ".env").write_text("X=1\n", encoding="utf-8")
+            _ejecutar_git(repo, "add", "a.py")
+            _ejecutar_git(repo, "commit", "-m", "init")
+            bl = raiz / "baseline.json"
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                codigo = va.main([str(repo), "--escribir-baseline", str(bl)])
+            self.assertEqual(codigo, va.SALIDA_HALLAZGOS)
+            contenido = bl.read_text(encoding="utf-8")
+            datos = json.loads(contenido)
+            self.assertEqual(datos["version"], 1)
+            self.assertRegex(datos["sal"], r"^[0-9a-f]{32}$")
+            self.assertTrue(any(e["archivo"] == "a.py" for e in datos["entradas"]))
+            self.assertTrue(any(e["archivo"] == ".env" for e in datos["entradas"]))
+            self.assertTrue(all(len(e["id"]) == 12 for e in datos["entradas"]))
+            # El JSON de baseline no contiene el secreto ni su cuerpo en claro.
+            self.assertNotIn(token, contenido)
+            self.assertNotIn(token[4:], contenido)
+
+            # Sin cambios: lo conocido se omite y el código de salida es limpio (también con --sin-huella).
+            for extra in ([], ["--sin-huella"]):
+                buf_out, buf_err = io.StringIO(), io.StringIO()
+                with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                    codigo = va.main([str(repo), "--baseline", str(bl), "--json", "-", *extra])
+                self.assertEqual(codigo, va.SALIDA_LIMPIA)
+                datos_json = json.loads(buf_out.getvalue())
+                self.assertEqual(datos_json["hallazgos"], [])
+                self.assertGreaterEqual(datos_json["ignorados_baseline"], 2)
+                self.assertIn("Ignorados por baseline", buf_err.getvalue())
+
+            # Un secreto nuevo sí se reporta; el ya registrado sigue omitido.
+            (repo / "b.py").write_text(f'TOKEN="{nuevo}"\n', encoding="utf-8")
+            _ejecutar_git(repo, "add", "b.py")
+            _ejecutar_git(repo, "commit", "-m", "nuevo")
+            buf_out = io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(io.StringIO()):
+                codigo = va.main([str(repo), "--baseline", str(bl), "--json", "-"])
+            self.assertEqual(codigo, va.SALIDA_HALLAZGOS)
+            archivos = {h["archivo"] for h in json.loads(buf_out.getvalue())["hallazgos"]}
+            self.assertEqual(archivos, {"b.py"})
+
+    def test_baseline_invalido_devuelve_uso(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raiz = Path(tmp)
+            sal = "ab" * 16
+            casos = {
+                "inexistente": None,
+                "json_roto": "{no es json",
+                "version": json.dumps({"version": 2, "sal": sal, "entradas": []}),
+                "sal": json.dumps({"version": 1, "sal": "zz", "entradas": []}),
+                "id": json.dumps(
+                    {"version": 1, "sal": sal, "entradas": [{"archivo": "a", "regla": "r", "categoria": "c", "id": "no"}]}
+                ),
+            }
+            for nombre, contenido in casos.items():
+                ruta = raiz / f"{nombre}.json"
+                if contenido is not None:
+                    ruta.write_text(contenido, encoding="utf-8")
+                err = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                    codigo = va.main([str(raiz), "--baseline", str(ruta)])
+                self.assertEqual(codigo, va.SALIDA_USO, nombre)
+                self.assertTrue(err.getvalue().strip(), nombre)
+            with self.assertRaises(ValueError):
+                va.auditar(str(raiz), ids_baseline={"a" * 12})
+
+    def test_escanear_contenido_con_sal_devuelve_id_estable_sin_secreto(self) -> None:
+        token = _crear_token_github()
+        contenido = f'TOKEN="{token}"\n'.encode("utf-8")
+        con_sal = va.escanear_contenido(contenido, "app.py", sal="ab" * 16)
+        self.assertTrue(con_sal)
+        self.assertTrue(all(len(r["id"]) == 12 for r in con_sal))
+        self.assertEqual(con_sal, va.escanear_contenido(contenido, "app.py", sal="ab" * 16))
+        self.assertNotEqual(con_sal[0]["id"], va.escanear_contenido(contenido, "app.py", sal="cd" * 16)[0]["id"])
+        self.assertNotIn("id", va.escanear_contenido(contenido, "app.py")[0])
 
 
 if __name__ == "__main__":
