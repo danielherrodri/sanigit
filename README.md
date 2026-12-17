@@ -220,7 +220,8 @@ jobs:
 ```text
 sanigit [-h] [--solo-actual] [--staged] [--umbral {low,medium,high,critical}]
         [--json JSON] [--csv CSV] [--max-mb MAX_MB] [--excluir PATRON]
-        [--fallar-si-omitidos] [--permitir-omitidos] [--sin-huella] [--version]
+        [--fallar-si-omitidos] [--permitir-omitidos] [--sin-huella]
+        [--baseline ARCHIVO.json] [--escribir-baseline ARCHIVO.json] [--version]
         objetivo
 ```
 
@@ -237,8 +238,27 @@ sanigit [-h] [--solo-actual] [--staged] [--umbral {low,medium,high,critical}]
 | `--fallar-si-omitidos` | `True` | Ya es el comportamiento por defecto; se conserva por compatibilidad con scripts existentes. |
 | `--permitir-omitidos` | `False` | No falla por archivos sin revisar por dentro (más de `--max-mb`); solo los reporta. Úsalo a conciencia. |
 | `--sin-huella` | `False` | Omite la huella (`HMAC-SHA256` con clave por ejecución) de cada secreto en la salida (más privacidad; impide correlacionar el mismo secreto en varias ubicaciones). |
+| `--baseline ARCHIVO.json` | — | Omite los hallazgos ya registrados en ese baseline (creado con `--escribir-baseline`). Solo los hallazgos **nuevos** aparecen en el informe y cuentan para el código de salida. Si el archivo no existe o no es un baseline válido, sale con código `2`. El resumen indica cuántos se ignoraron (`ignorados_baseline` en el JSON). |
+| `--escribir-baseline ARCHIVO.json` | — | Guarda los hallazgos reportados (tras `--umbral` y `--excluir`) como baseline. Cada entrada lleva un `id` estable: HMAC-SHA256 truncado con una sal aleatoria guardada en el propio archivo, sobre el valor del secreto + archivo + regla. El archivo **nunca contiene el valor de un secreto**. Puede combinarse con `--baseline` (reutiliza su sal). |
 | `--version` | — | Muestra la versión (`sanigit 1.0.2`) y termina con código `0`. |
 | `-h`, `--help` | — | Muestra la ayuda del CLI y termina con código `0`. |
+
+### Supresión en línea (`sanigit:ignore`) y baseline
+
+- **Supresión en línea:** si la línea de un hallazgo contiene el texto `sanigit:ignore` (distingue mayúsculas), ese hallazgo se descarta. Solo afecta a la línea que contiene la marca, en archivos de texto (no binarios), y aplica igual a disco, `HEAD`, `--staged` e historial. Las ocurrencias suprimidas se indican en el resumen y en el campo `suprimidos` del JSON; no aparecen en el informe ni cuentan para el código de salida.
+
+  ```python
+  fixture = cargar_fixture()  # sanigit:ignore  (esta línea no aparece en el informe)
+  ```
+
+- **Baseline:** úsalo para adoptar Sanigit en un repositorio con deudas conocidas sin que el CI falle por ellas:
+
+  ```console
+  $ sanigit . --escribir-baseline sanigit-baseline.json   # registra lo que hay hoy
+  $ sanigit . --baseline sanigit-baseline.json            # a partir de ahora solo falla con secretos nuevos
+  ```
+
+  Límites: la sal va dentro del archivo, así que el baseline no es un secreto. Con un secreto de baja entropía (p. ej. una contraseña corta), quien tenga el archivo puede probar candidatos offline. Trátalo como un artefacto interno y no lo subas a repositorios públicos. Los secretos aleatorios no son adivinables de esta forma.
 
 ### Piping a `jq` y esquema JSON real
 
