@@ -255,6 +255,40 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         binario=True,
     ),
     ReglaContenido(
+        "gitlab-token",
+        "gitlab_token",
+        "critical",
+        re.compile(rb"(?<![A-Za-z0-9_-])glpat-(?P<value>[A-Za-z0-9_-]{20})(?![A-Za-z0-9_-])"),
+        binario=True,
+        entropia=3.0,
+    ),
+    ReglaContenido(
+        "digitalocean-token",
+        "digitalocean_token",
+        "critical",
+        re.compile(rb"(?<![A-Za-z0-9_])do[opr]_v1_(?P<value>[a-f0-9]{64})(?![A-Za-z0-9_])"),
+        binario=True,
+        entropia=3.0,
+    ),
+    ReglaContenido(
+        "shopify-token",
+        "shopify_token",
+        "critical",
+        re.compile(rb"(?<![A-Za-z0-9_])shp(?:at|ca|pa|ss)_(?P<value>[a-fA-F0-9]{32})(?![A-Za-z0-9_])"),
+        binario=True,
+        entropia=3.0,
+    ),
+    ReglaContenido(
+        "azure-storage-key",
+        "azure_storage_key",
+        "critical",
+        re.compile(
+            rb"(?<![A-Za-z0-9_])(?:AccountKey|SharedAccessKey)=(?P<value>[A-Za-z0-9+/]{80,90}={0,2})"
+            rb"(?![A-Za-z0-9+/=])"
+        ),
+        entropia=3.5,
+    ),
+    ReglaContenido(
         "telegram-bot-token",
         "telegram_token",
         "critical",
@@ -349,6 +383,23 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         re.compile(rb"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
         binario=True,
     ),
+    # Prefijos cortos y genéricos (SK, key-): sin entropía darían demasiados falsos positivos.
+    ReglaContenido(
+        "twilio-api-key",
+        "twilio_key",
+        "high",
+        re.compile(rb"(?<![A-Za-z0-9_])SK(?P<value>[0-9a-fA-F]{32})(?![A-Za-z0-9_])"),
+        binario=True,
+        entropia=3.0,
+    ),
+    ReglaContenido(
+        "mailgun-api-key",
+        "mailgun_key",
+        "high",
+        re.compile(rb"(?<![A-Za-z0-9_-])key-(?P<value>[0-9a-f]{32})(?![A-Za-z0-9_-])"),
+        binario=True,
+        entropia=3.0,
+    ),
     ReglaContenido(
         "assignment-env",
         GENERICA,
@@ -402,6 +453,12 @@ DESCRIPCION_CATEGORIA = {
     "google_api_key": "Llave de API de Google",
     "google_oauth_secret": "Secreto de cliente OAuth de Google",
     "jfrog_artifactory": "Llave de JFrog Artifactory",
+    "gitlab_token": "Token de acceso personal de GitLab",
+    "digitalocean_token": "Token de DigitalOcean",
+    "shopify_token": "Token de Shopify",
+    "azure_storage_key": "Llave de cuenta de Azure Storage",
+    "twilio_key": "Llave de API de Twilio",
+    "mailgun_key": "Llave de API de Mailgun",
     "telegram_token": "Token de bot de Telegram",
     "huggingface_token": "Token de Hugging Face",
     "sendgrid_key": "Llave de API de SendGrid",
