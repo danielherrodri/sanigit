@@ -972,5 +972,79 @@ class TestBordesMenores(unittest.TestCase):
         self.assertTrue(va._ruta_excluida("tests/a.py", anclado))
 
 
+# Valores aleatorios fijos (generados una vez, sin relación con credenciales reales).
+_GITLAB_VALOR = "AjcW-9lUHHGaN9RNl5lC"
+_DO_VALOR = "3aa7becbc2038f6634d07084e4f2394de761ec61abf6d84f35da467bd3cea33d"
+_SHOPIFY_VALOR = "C5D0d53B61e8Baeb2afC9Ee2B1e4a673"
+_AZURE_VALOR = (
+    "eqr+NebSZzaEk9GB0yOeHDgfy1r454BcXvSgABccubUF/FL/Pf03OBCjdzmnLB5sSptw3+cWaYd200QUUM2xog=="
+)
+_TWILIO_VALOR = "8e66d2ae4d6dcd7e07740fc7245fbd99"
+_MAILGUN_VALOR = "e85e306cf93351ea28786fa53f702885"
+
+
+def _detectados(texto: str, ruta: str = "app.py") -> list:
+    return va.escanear_contenido((texto + "\n").encode("utf-8"), ruta)
+
+
+class TestNuevasReglasProveedoresM14(unittest.TestCase):
+    def test_gitlab_positivo(self) -> None:
+        res = _detectados(_unir("glpat-", _GITLAB_VALOR))
+        self.assertTrue(any(h["regla"] == "gitlab-token" and h["gravedad"] == "critical" for h in res), res)
+
+    def test_gitlab_negativo_corto_o_placeholder(self) -> None:
+        self.assertEqual(_detectados(_unir("glpat-", _GITLAB_VALOR[:8])), [])
+        self.assertEqual(_detectados(_unir("glpat-", "A" * 20)), [])
+
+    def test_digitalocean_positivo_todos_los_prefijos(self) -> None:
+        for prefijo in ("dop_v1_", "doo_v1_", "dor_v1_"):
+            with self.subTest(prefijo=prefijo):
+                res = _detectados(_unir(prefijo, _DO_VALOR))
+                self.assertTrue(any(h["regla"] == "digitalocean-token" for h in res), res)
+
+    def test_digitalocean_negativo_corto_o_placeholder(self) -> None:
+        self.assertEqual(_detectados(_unir("dop_v1_", _DO_VALOR[:16])), [])
+        self.assertEqual(_detectados(_unir("dop_v1_", "0" * 64)), [])
+
+    def test_shopify_positivo_todos_los_prefijos(self) -> None:
+        for prefijo in ("shpat_", "shpca_", "shppa_", "shpss_"):
+            with self.subTest(prefijo=prefijo):
+                res = _detectados(_unir(prefijo, _SHOPIFY_VALOR))
+                self.assertTrue(any(h["regla"] == "shopify-token" for h in res), res)
+
+    def test_shopify_negativo_corto_o_placeholder(self) -> None:
+        self.assertEqual(_detectados(_unir("shpat_", _SHOPIFY_VALOR[:10])), [])
+        self.assertEqual(_detectados(_unir("shpat_", "a" * 32)), [])
+
+    def test_azure_storage_positivo_accountkey_y_sharedaccesskey(self) -> None:
+        for clave in ("AccountKey=", "SharedAccessKey="):
+            with self.subTest(clave=clave):
+                res = _detectados(_unir(clave, _AZURE_VALOR), "appsettings.json")
+                self.assertTrue(any(h["regla"] == "azure-storage-key" and h["gravedad"] == "critical" for h in res), res)
+
+    def test_azure_storage_negativo_corto_o_placeholder(self) -> None:
+        self.assertEqual(_detectados(_unir("AccountKey=", "abc123"), ".env"), [])
+        self.assertEqual(_detectados(_unir("AccountKey=", "A" * 88), ".env"), [])
+
+    def test_twilio_positivo(self) -> None:
+        res = _detectados(_unir("SK", _TWILIO_VALOR))
+        self.assertTrue(any(h["regla"] == "twilio-api-key" and h["gravedad"] == "high" for h in res), res)
+
+    def test_twilio_negativo_corto_placeholder_o_sin_limite(self) -> None:
+        self.assertEqual(_detectados(_unir("SK", _TWILIO_VALOR[:8])), [])
+        self.assertEqual(_detectados(_unir("SK", "0" * 32)), [])
+        # 33 caracteres hexadecimales: el lookahead impide tomar un identificador más largo.
+        self.assertEqual(_detectados(_unir("SK", _TWILIO_VALOR, "f")), [])
+
+    def test_mailgun_positivo(self) -> None:
+        res = _detectados(_unir("key-", _MAILGUN_VALOR))
+        self.assertTrue(any(h["regla"] == "mailgun-api-key" and h["gravedad"] == "high" for h in res), res)
+
+    def test_mailgun_negativo_corto_placeholder_o_con_prefijo_de_palabra(self) -> None:
+        self.assertEqual(_detectados(_unir("key-", _MAILGUN_VALOR[:8])), [])
+        self.assertEqual(_detectados(_unir("key-", "0" * 32)), [])
+        self.assertEqual(_detectados(_unir("monkey-", _MAILGUN_VALOR)), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -122,12 +122,18 @@ Las reglas marcadas con **Binario** también inspeccionan archivos binarios/comp
 | **CRÍTICA** | `npm-token` | `npm_token` | Tokens de publicación/acceso de npm (`npm_...`) | Sí |
 | **CRÍTICA** | `pypi-token` | `pypi_token` | Macaroons de API de PyPI (`pypi-AgEIcHlwaS5vcmc...`) | Sí |
 | **CRÍTICA** | `jfrog-artifactory` | `jfrog_artifactory` | Llaves de JFrog Artifactory (`AKCp...`) | Sí |
+| **CRÍTICA** | `gitlab-token` | `gitlab_token` | Tokens de acceso personal de GitLab (`glpat-` + 20 caracteres; entropía ≥ 3.0) | Sí |
+| **CRÍTICA** | `digitalocean-token` | `digitalocean_token` | Tokens de DigitalOcean (`dop_v1_`, `doo_v1_`, `dor_v1_` + 64 hexadecimales; entropía ≥ 3.0) | Sí |
+| **CRÍTICA** | `shopify-token` | `shopify_token` | Tokens de Shopify (`shpat_`, `shpca_`, `shppa_`, `shpss_` + 32 hexadecimales; entropía ≥ 3.0) | Sí |
+| **CRÍTICA** | `azure-storage-key` | `azure_storage_key` | Llaves de cuenta de Azure Storage en `AccountKey=` o `SharedAccessKey=` (base64 de ~88 caracteres; entropía ≥ 3.5) | No |
 | **CRÍTICA** | `connection-password` | `database_credential` | Contraseñas en URIs (`postgres`/`postgresql`, `mysql`, `mariadb`, `mssql`, `sqlserver`, `oracle`, `cockroachdb`, `clickhouse` + drivers `+asyncpg`/etc., `mongodb`/`+srv`, `redis`/`rediss`, `amqp`/`amqps`, Artifactory) | No |
 | **CRÍTICA** | `frontend-bundle-secret` | `frontend_bundle_secret` | Asignación con valor literal secreto en variables públicas de frontend (`VITE_`, `NEXT_PUBLIC_`, `EXPO_PUBLIC_`, `NUXT_PUBLIC_`, `PUBLIC_`) | No |
 | **ALTA** | `aws-access-key-id` | `aws_access_key` | IDs de acceso AWS `AKIA...` / `ASIA...` (ignora llaves dummy `...EXAMPLE`) | Sí |
 | **ALTA** | `frontend-bundle-secret-ref` | `frontend_bundle_secret` | Referencias `import.meta.env.*` / `process.env.*` a variables públicas con nombre de secreto | No |
 | **ALTA** | `slack-webhook` | `slack_token` | Webhooks entrantes `https://hooks.slack.com/services/...` | Sí |
 | **ALTA** | `jwt` | `jwt` | Tokens JWT firmados de 3 segmentos (`eyJ...`) | Sí |
+| **ALTA** | `twilio-api-key` | `twilio_key` | Llaves de API de Twilio (`SK` + 32 hexadecimales, con límites y entropía ≥ 3.0) | Sí |
+| **ALTA** | `mailgun-api-key` | `mailgun_key` | Llaves de API de Mailgun (`key-` + 32 hexadecimales, con límites y entropía ≥ 3.0) | Sí |
 | **MEDIA** | `assignment-env` / `assignment-config` / `assignment-quoted` | `generic_secret_assignment` | Asignaciones de `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN`, `API_KEY`, `CRYPTO_KEY`, `PRIVATE_KEY`, `ACCESS_KEY` con alta entropía o passphrases (`len ≥ 24`, `entropía ≥ 3.8`) | No |
 
 ### B. Reglas de ruta y archivos sensibles (`detector: "ruta"`)
