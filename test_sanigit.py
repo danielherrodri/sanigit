@@ -1045,6 +1045,7 @@ class TestNuevasReglasProveedoresM14(unittest.TestCase):
         self.assertEqual(_detectados(_unir("key-", "0" * 32)), [])
         self.assertEqual(_detectados(_unir("monkey-", _MAILGUN_VALOR)), [])
 
+
 class TestIgnoreEnLineaYBaseline(unittest.TestCase):
     def test_ignore_en_linea_suprime_solo_su_linea(self) -> None:
         token_a = _crear_token_github()
