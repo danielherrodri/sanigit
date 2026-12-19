@@ -6,7 +6,7 @@
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](https://github.com/danielherrodri/sanigit/blob/main/pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-10B981)](https://github.com/danielherrodri/sanigit/blob/main/sanigit.py)
 [![100% Offline](https://img.shields.io/badge/runtime-100%25%20offline-0EA5E9)](#por-qué-sanigit)
-[![Version v1.0.2](https://img.shields.io/badge/release-v1.0.2-F59E0B)](https://github.com/danielherrodri/sanigit/releases/tag/v1.0.2)
+[![Version v1.0.3](https://img.shields.io/badge/release-v1.0.3-F59E0B)](https://github.com/danielherrodri/sanigit/releases/tag/v1.0.3)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6366F1)](https://github.com/danielherrodri/sanigit/blob/main/LICENSE)
 
 ---
@@ -51,17 +51,17 @@ Requisitos: **Python 3.8+** y **`git`** en el `PATH` (Linux, macOS o Windows).
 ### 1. Ejecución efímera sin instalar (`uvx`)
 
 ```bash
-uvx --from git+https://github.com/danielherrodri/sanigit@v1.0.2 sanigit .
+uvx --from git+https://github.com/danielherrodri/sanigit@v1.0.3 sanigit .
 ```
 
 ### 2. Instalación aislada como CLI global (`pipx` / `pip`)
 
 ```bash
 # Recomendado: entorno aislado con pipx
-pipx install git+https://github.com/danielherrodri/sanigit@v1.0.2
+pipx install git+https://github.com/danielherrodri/sanigit@v1.0.3
 
 # Alternativa con pip en un entorno virtual
-python3 -m pip install git+https://github.com/danielherrodri/sanigit@v1.0.2
+python3 -m pip install git+https://github.com/danielherrodri/sanigit@v1.0.3
 
 sanigit .
 ```
@@ -71,8 +71,8 @@ sanigit .
 **Linux / macOS:**
 
 ```bash
-curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.2/sanigit.py
-curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.2/SHA256SUMS.txt
+curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.3/sanigit.py
+curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.3/SHA256SUMS.txt
 grep "  sanigit.py$" SHA256SUMS.txt | sha256sum -c -
 python3 sanigit.py .
 ```
@@ -80,7 +80,7 @@ python3 sanigit.py .
 **Windows (PowerShell):**
 
 ```powershell
-$base = "https://github.com/danielherrodri/sanigit/releases/download/v1.0.2"
+$base = "https://github.com/danielherrodri/sanigit/releases/download/v1.0.3"
 irm "$base/sanigit.py" -OutFile sanigit.py
 irm "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
 
@@ -91,7 +91,7 @@ if ($actual -ne $esperado) { throw "Checksum SHA-256 inválido para sanigit.py" 
 python .\sanigit.py .
 ```
 
-> **Nota (repositorios públicos vs privados):** los comandos anteriores consumen directamente los assets públicos del Release. Si alojas un mirror o fork privado, descarga y verifica los mismos artefactos autenticándote con GitHub CLI (`gh release download v1.0.2 -R org/sanigit -p "sanigit.py" -p "SHA256SUMS.txt"`) o enviando `Authorization: Bearer $GH_TOKEN`.
+> **Nota (repositorios públicos vs privados):** los comandos anteriores consumen directamente los assets públicos del Release. Si alojas un mirror o fork privado, descarga y verifica los mismos artefactos autenticándote con GitHub CLI (`gh release download v1.0.3 -R org/sanigit -p "sanigit.py" -p "SHA256SUMS.txt"`) o enviando `Authorization: Bearer $GH_TOKEN`.
 
 ---
 
@@ -172,7 +172,7 @@ if command -v sanigit >/dev/null 2>&1; then
 elif [ -f "./sanigit.py" ]; then
   exec python3 ./sanigit.py . --staged --umbral high
 else
-  echo "sanigit no está instalado. Instálalo con: pipx install git+https://github.com/danielherrodri/sanigit@v1.0.2" >&2
+  echo "sanigit no está instalado. Instálalo con: pipx install git+https://github.com/danielherrodri/sanigit@v1.0.3" >&2
   exit 1
 fi
 ```
@@ -207,10 +207,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Descargar y verificar Sanigit v1.0.2
+      - name: Descargar y verificar Sanigit v1.0.3
         run: |
-          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.2/sanigit.py
-          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.2/SHA256SUMS.txt
+          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.3/sanigit.py
+          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.3/SHA256SUMS.txt
           grep "  sanigit.py$" SHA256SUMS.txt | sha256sum -c -
 
       - name: Ejecutar auditoría (bloquea en gravedad ALTA o CRÍTICA)
@@ -246,7 +246,7 @@ sanigit [-h] [--solo-actual] [--staged] [--umbral {low,medium,high,critical}]
 | `--sin-huella` | `False` | Omite la huella (`HMAC-SHA256` con clave por ejecución) de cada secreto en la salida (más privacidad; impide correlacionar el mismo secreto en varias ubicaciones). |
 | `--baseline ARCHIVO.json` | — | Omite los hallazgos ya registrados en ese baseline (creado con `--escribir-baseline`). Solo los hallazgos **nuevos** aparecen en el informe y cuentan para el código de salida. Si el archivo no existe o no es un baseline válido, sale con código `2`. El resumen indica cuántos se ignoraron (`ignorados_baseline` en el JSON). |
 | `--escribir-baseline ARCHIVO.json` | — | Guarda los hallazgos reportados (tras `--umbral` y `--excluir`) como baseline. Cada entrada lleva un `id` estable: HMAC-SHA256 truncado con una sal aleatoria guardada en el propio archivo, sobre el valor del secreto + archivo + regla. El archivo **nunca contiene el valor de un secreto**. Puede combinarse con `--baseline` (reutiliza su sal). |
-| `--version` | — | Muestra la versión (`sanigit 1.0.2`) y termina con código `0`. |
+| `--version` | — | Muestra la versión (`sanigit 1.0.3`) y termina con código `0`. |
 | `-h`, `--help` | — | Muestra la ayuda del CLI y termina con código `0`. |
 
 ### Supresión en línea (`sanigit:ignore`) y baseline
@@ -276,7 +276,7 @@ $ sanigit . --umbral high --json - | jq '{herramienta, resumen, primer_hallazgo:
 
 ```json
 {
-  "herramienta": "sanigit 1.0.2",
+  "herramienta": "sanigit 1.0.3",
   "resumen": {
     "critical": 2,
     "high": 0,
@@ -332,7 +332,7 @@ python3 -B sanigit.py . --solo-actual
 1. Actualiza la única fuente de verdad: la constante `VERSION` en `sanigit.py` (`pyproject.toml` la lee de ahí vía `dynamic = ["version"]`, `attr = "sanigit.VERSION"`).
 2. Confirma los cambios en `main`, crea un tag anotado `v<VERSION>` coincidente y empújalo:
    ```bash
-   git tag -a v1.0.2 -m "Release v1.0.2"
+   git tag -a v1.0.3 -m "Release v1.0.3"
    git push origin main --follow-tags
    ```
 3. El workflow **CI y Release** (`.github/workflows/release.yml`) ejecutará la matriz de tests en Ubuntu (Python 3.8, 3.11, 3.13), Windows (3.11, 3.13) y macOS (3.11, 3.13), validará que el tag coincida exactamente con `sanigit.VERSION`, probará el `.whl` en un entorno limpio y publicará el GitHub Release con `sanigit.py`, `.whl`, `.tar.gz` y `SHA256SUMS.txt`.

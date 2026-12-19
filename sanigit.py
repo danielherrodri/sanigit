@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""Sanigit · auditoría de un repositorio desde la consola.
+r"""Sanigit 1.0.3 · auditoría de un repositorio desde la consola.
 
 Revisa un repositorio de git (una carpeta local o una URL) y busca:
 
@@ -51,7 +51,8 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import BinaryIO, Dict, Iterator, List, Optional, Set, TextIO, Tuple, Union
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
+__version__ = VERSION
 SALIDA_LIMPIA, SALIDA_HALLAZGOS, SALIDA_USO, SALIDA_FALLA = 0, 1, 2, 3
 GRAVEDADES = ("low", "medium", "high", "critical")
 ORDEN = {nombre: posicion for posicion, nombre in enumerate(GRAVEDADES)}
