@@ -6,7 +6,7 @@
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](https://github.com/danielherrodri/sanigit/blob/main/pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-10B981)](https://github.com/danielherrodri/sanigit/blob/main/sanigit.py)
 [![100% Offline](https://img.shields.io/badge/runtime-100%25%20offline-0EA5E9)](#por-qué-sanigit)
-[![Version v1.0.3](https://img.shields.io/badge/release-v1.0.3-F59E0B)](https://github.com/danielherrodri/sanigit/releases/tag/v1.0.3)
+[![Version v1.0.4](https://img.shields.io/badge/release-v1.0.4-F59E0B)](https://github.com/danielherrodri/sanigit/releases/tag/v1.0.4)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6366F1)](https://github.com/danielherrodri/sanigit/blob/main/LICENSE)
 
 ---
@@ -51,17 +51,17 @@ Requisitos: **Python 3.8+** y **`git`** en el `PATH` (Linux, macOS o Windows).
 ### 1. Ejecución efímera sin instalar (`uvx`)
 
 ```bash
-uvx --from git+https://github.com/danielherrodri/sanigit@v1.0.3 sanigit .
+uvx --from git+https://github.com/danielherrodri/sanigit@v1.0.4 sanigit .
 ```
 
 ### 2. Instalación aislada como CLI global (`pipx` / `pip`)
 
 ```bash
 # Recomendado: entorno aislado con pipx
-pipx install git+https://github.com/danielherrodri/sanigit@v1.0.3
+pipx install git+https://github.com/danielherrodri/sanigit@v1.0.4
 
 # Alternativa con pip en un entorno virtual
-python3 -m pip install git+https://github.com/danielherrodri/sanigit@v1.0.3
+python3 -m pip install git+https://github.com/danielherrodri/sanigit@v1.0.4
 
 sanigit .
 ```
@@ -71,8 +71,8 @@ sanigit .
 **Linux / macOS:**
 
 ```bash
-curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.3/sanigit.py
-curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.3/SHA256SUMS.txt
+curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.4/sanigit.py
+curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.4/SHA256SUMS.txt
 grep "  sanigit.py$" SHA256SUMS.txt | sha256sum -c -
 python3 sanigit.py .
 ```
@@ -80,7 +80,7 @@ python3 sanigit.py .
 **Windows (PowerShell):**
 
 ```powershell
-$base = "https://github.com/danielherrodri/sanigit/releases/download/v1.0.3"
+$base = "https://github.com/danielherrodri/sanigit/releases/download/v1.0.4"
 irm "$base/sanigit.py" -OutFile sanigit.py
 irm "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
 
@@ -91,7 +91,7 @@ if ($actual -ne $esperado) { throw "Checksum SHA-256 inválido para sanigit.py" 
 python .\sanigit.py .
 ```
 
-> **Nota (repositorios públicos vs privados):** los comandos anteriores consumen directamente los assets públicos del Release. Si alojas un mirror o fork privado, descarga y verifica los mismos artefactos autenticándote con GitHub CLI (`gh release download v1.0.3 -R org/sanigit -p "sanigit.py" -p "SHA256SUMS.txt"`) o enviando `Authorization: Bearer $GH_TOKEN`.
+> **Nota (repositorios públicos vs privados):** los comandos anteriores consumen directamente los assets públicos del Release. Si alojas un mirror o fork privado, descarga y verifica los mismos artefactos autenticándote con GitHub CLI (`gh release download v1.0.4 -R org/sanigit -p "sanigit.py" -p "SHA256SUMS.txt"`) o enviando `Authorization: Bearer $GH_TOKEN`.
 
 ---
 
@@ -165,7 +165,7 @@ Sanigit informa de los hallazgos. La corrección del código es manual. La herra
 2. Si identificas un secreto real, revócalo o rótalo en el proveedor. Corrige solo el código afectado y ejecuta las pruebas del proyecto.
 3. Revisa los cambios con `git diff`. Una vez preparados, ejecuta `sanigit . --staged` para comprobar lo que entraría en el commit. Una corrección local puede dejar un hallazgo en `HEAD` o en el historial.
 
-**Cambio de compatibilidad en las exportaciones.** Usa nombres nuevos y distintos para los dos informes. Si ya existe el destino, incluso si es un enlace, Sanigit devuelve `3` y conserva el original. También rechaza destinos dentro de los metadatos de Git. Evita redirigir la salida con `>` a archivos que quieras conservar. El intérprete de comandos puede vaciarlos antes de iniciar Sanigit.
+**Cambio de compatibilidad en las exportaciones.** Los informes (`--json`, `--csv`) y el baseline (`--escribir-baseline`) solo se crean en archivos nuevos y con rutas distintas entre sí. Si el destino ya existe, incluso si es un enlace, Sanigit termina con código `3` y conserva el original intacto. También rechaza destinos dentro de los metadatos de Git. Evita redirigir la salida con `>` a archivos que quieras conservar. El intérprete de comandos puede vaciarlos antes de iniciar Sanigit.
 
 ## Recetas listas para CI/CD y Git Hooks
 
@@ -184,7 +184,7 @@ if command -v sanigit >/dev/null 2>&1; then
 elif [ -f "./sanigit.py" ]; then
   exec python3 ./sanigit.py . --staged --umbral high
 else
-  echo "sanigit no está instalado. Instálalo con: pipx install git+https://github.com/danielherrodri/sanigit@v1.0.3" >&2
+  echo "sanigit no está instalado. Instálalo con: pipx install git+https://github.com/danielherrodri/sanigit@v1.0.4" >&2
   exit 1
 fi
 ```
@@ -219,10 +219,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Descargar y verificar Sanigit v1.0.3
+      - name: Descargar y verificar Sanigit v1.0.4
         run: |
-          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.3/sanigit.py
-          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.3/SHA256SUMS.txt
+          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.4/sanigit.py
+          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.4/SHA256SUMS.txt
           grep "  sanigit.py$" SHA256SUMS.txt | sha256sum -c -
 
       - name: Ejecutar auditoría (bloquea en gravedad ALTA o CRÍTICA)
@@ -249,16 +249,16 @@ sanigit [-h] [--solo-actual] [--staged] [--umbral {low,medium,high,critical}]
 | `--solo-actual` | `False` | Omite el escaneo del historial de commits y revisa solo la versión actual (disco + `HEAD`). |
 | `--staged` | `False` | Audita solo el contenido del índice (`git add`), pensado para hooks `pre-commit`: detecta secretos staged aunque ya hayan sido borrados del disco. Requiere un repositorio git con índice. |
 | `--umbral` | `low` | Gravedad mínima (`low`, `medium`, `high`, `critical`) que se imprime, se exporta y activa el código de salida `1`. |
-| `--json RUTA` | — | Crea un archivo nuevo JSON UTF-8 con el informe filtrado por `--umbral`. Con `-`, escribe el JSON en `stdout` y envía el reporte humano a `stderr`. |
-| `--csv RUTA` | — | Crea un archivo nuevo CSV filtrado por `--umbral` (`utf-8-sig` en disco para Excel, sanitizado contra *Formula Injection*). Con `-`, escribe en `stdout` y envía el reporte humano a `stderr`. |
+| `--json RUTA` | — | Crea un archivo nuevo JSON UTF-8 con el informe filtrado por `--umbral` (si `RUTA` ya existe, termina con código `3`). Con `-`, escribe el JSON en `stdout` y envía el reporte humano a `stderr`. |
+| `--csv RUTA` | — | Crea un archivo nuevo CSV filtrado por `--umbral` (`utf-8-sig` en disco para Excel, sanitizado contra *Formula Injection*; si `RUTA` ya existe, termina con código `3`). Con `-`, escribe en `stdout` y envía el reporte humano a `stderr`. |
 | `--max-mb FLOAT` | `5` | Tamaño máximo en MB para inspeccionar el contenido de un archivo o blob (`> 0`). Los archivos mayores se registran en `omitidos_por_tamano`, siguen evaluándose por nombre/ruta y **hacen que la ejecución termine con código `1`** (evita evasión por tamaño) salvo que uses `--permitir-omitidos`. |
 | `--excluir PATRON` | `[]` | Excluye rutas que coincidan con el patrón (`fnmatch`, repetible). Un patrón sin `/` aplica en cualquier nivel como en `.gitignore` (`--excluir fixtures` excluye `fixtures/`, `src/fixtures/`…); con `/` se ancla a la raíz (`tests/*`). En Windows y macOS no distingue mayúsculas. |
 | `--fallar-si-omitidos` | `True` | Ya es el comportamiento por defecto; se conserva por compatibilidad con scripts existentes. |
 | `--permitir-omitidos` | `False` | No falla por archivos sin revisar por dentro (más de `--max-mb`); solo los reporta. Úsalo a conciencia. |
 | `--sin-huella` | `False` | Omite la huella (`HMAC-SHA256` con clave por ejecución) de cada secreto en la salida (más privacidad; impide correlacionar el mismo secreto en varias ubicaciones). |
 | `--baseline ARCHIVO.json` | — | Omite los hallazgos ya registrados en ese baseline (creado con `--escribir-baseline`). Solo los hallazgos **nuevos** aparecen en el informe y cuentan para el código de salida. Si el archivo no existe o no es un baseline válido, sale con código `2`. El resumen indica cuántos se ignoraron (`ignorados_baseline` en el JSON). |
-| `--escribir-baseline ARCHIVO.json` | — | Guarda los hallazgos reportados (tras `--umbral` y `--excluir`) como baseline. Cada entrada lleva un `id` estable: HMAC-SHA256 truncado con una sal aleatoria guardada en el propio archivo, sobre el valor del secreto + archivo + regla. El archivo **nunca contiene el valor de un secreto**. Puede combinarse con `--baseline` (reutiliza su sal). |
-| `--version` | — | Muestra la versión (`sanigit 1.0.3`) y termina con código `0`. |
+| `--escribir-baseline ARCHIVO.json` | — | Crea un archivo nuevo de baseline con los hallazgos reportados (tras `--umbral` y `--excluir`); si el destino ya existe, termina con código `3` sin sobrescribirlo. Cada entrada lleva un `id` estable: HMAC-SHA256 truncado con una sal aleatoria guardada en el propio archivo, sobre el valor del secreto + archivo + regla. El archivo **nunca contiene el valor de un secreto**. Puede combinarse con `--baseline` hacia una ruta nueva (reutiliza su sal). |
+| `--version` | — | Muestra la versión (`sanigit 1.0.4`) y termina con código `0`. |
 | `-h`, `--help` | — | Muestra la ayuda del CLI y termina con código `0`. |
 
 ### Supresión en línea (`sanigit:ignore`) y baseline
@@ -272,11 +272,11 @@ sanigit [-h] [--solo-actual] [--staged] [--umbral {low,medium,high,critical}]
 - **Baseline:** úsalo para adoptar Sanigit en un repositorio con deudas conocidas sin que el CI falle por ellas:
 
   ```console
-  $ sanigit . --escribir-baseline sanigit-baseline.json   # registra lo que hay hoy
+  $ sanigit . --escribir-baseline sanigit-baseline.json   # crea un archivo nuevo con lo que hay hoy
   $ sanigit . --baseline sanigit-baseline.json            # a partir de ahora solo falla con secretos nuevos
   ```
 
-  Límites: la sal va dentro del archivo, así que el baseline no es un secreto. Con un secreto de baja entropía (p. ej. una contraseña corta), quien tenga el archivo puede probar candidatos offline. Trátalo como un artefacto interno y no lo subas a repositorios públicos. Los secretos aleatorios no son adivinables de esta forma.
+  El baseline solo se crea en un archivo nuevo: si el destino ya existe, termina con código `3`. Límites: la sal va dentro del archivo, así que el baseline no es un secreto. Con un secreto de baja entropía (p. ej. una contraseña corta), quien tenga el archivo puede probar candidatos offline. Trátalo como un artefacto interno y no lo subas a repositorios públicos. Los secretos aleatorios no son adivinables de esta forma.
 
 ### Piping a `jq` y esquema JSON real
 
@@ -288,7 +288,7 @@ $ sanigit . --umbral high --json - | jq '{herramienta, resumen, primer_hallazgo:
 
 ```json
 {
-  "herramienta": "sanigit 1.0.3",
+  "herramienta": "sanigit 1.0.4",
   "resumen": {
     "critical": 2,
     "high": 0,
@@ -320,8 +320,8 @@ $ sanigit . --umbral high --json - | jq '{herramienta, resumen, primer_hallazgo:
 | :---: | --- | --- |
 | `0` | `SALIDA_LIMPIA` | Auditoría completada sin hallazgos con gravedad igual o superior a `--umbral` (o ejecución de `--help` / `--version`). |
 | `1` | `SALIDA_HALLAZGOS` | Se detectó al menos un hallazgo con gravedad igual o superior a `--umbral`, o algún archivo quedó sin revisar por dentro por superar `--max-mb` (salvo `--permitir-omitidos`). |
-| `2` | `SALIDA_USO` | Error de uso o argumentos inválidos (carpeta inexistente, `--max-mb` no positivo o no finito, `--umbral` inválido, mismo destino para JSON y CSV, o `--fallar-si-omitidos` junto con `--permitir-omitidos`). |
-| `3` | `SALIDA_FALLA` | Falla de Git (`git` ausente en `PATH`, repositorio corrupto, error de permisos/propiedad, fallo de red al clonar una URL) o de sistema (por ejemplo, no se pudo escribir `--json`/`--csv` en la ruta indicada). |
+| `2` | `SALIDA_USO` | Error de uso o argumentos inválidos (carpeta inexistente, `--max-mb` no positivo o no finito, `--umbral` inválido, mismo destino entre `--json`, `--csv` y `--escribir-baseline`, o `--fallar-si-omitidos` junto con `--permitir-omitidos`). |
+| `3` | `SALIDA_FALLA` | Falla de Git (`git` ausente en `PATH`, repositorio corrupto o lectura incompleta, error de permisos/propiedad, fallo de red al clonar una URL) o de sistema (por ejemplo, si el destino de `--json`, `--csv` o `--escribir-baseline` ya existe, está dentro de metadatos de Git o no se puede crear). |
 
 ---
 
@@ -344,7 +344,7 @@ python3 -B sanigit.py . --solo-actual
 1. Actualiza la única fuente de verdad: la constante `VERSION` en `sanigit.py` (`pyproject.toml` la lee de ahí vía `dynamic = ["version"]`, `attr = "sanigit.VERSION"`).
 2. Confirma los cambios en `main`, crea un tag anotado `v<VERSION>` coincidente y empújalo:
    ```bash
-   git tag -a v1.0.3 -m "Release v1.0.3"
+   git tag -a v1.0.4 -m "Release v1.0.4"
    git push origin main --follow-tags
    ```
 3. El workflow **CI y Release** (`.github/workflows/release.yml`) ejecutará la matriz de tests en Ubuntu (Python 3.8, 3.11, 3.13), Windows (3.11, 3.13) y macOS (3.11, 3.13), validará que el tag coincida exactamente con `sanigit.VERSION`, probará el `.whl` en un entorno limpio y publicará el GitHub Release con `sanigit.py`, `.whl`, `.tar.gz` y `SHA256SUMS.txt`.
