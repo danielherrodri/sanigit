@@ -21,7 +21,7 @@ Archivos actuales revisados: 3 · versiones antiguas revisadas: 1
 Hallazgos: 2 CRÍTICA · 0 ALTA · 0 MEDIA · 0 BAJA
 
 [CRÍTICA] Llave secreta de AWS · config.yaml:1 · en disco (sin commit) · huella f32dda1376ee
-[CRÍTICA] Token de GitHub · src/client.py:1 · solo en historial (commit 0f3f30c40ff19ba97dea70f82d2885da1fa81500, dev, 2026-12-12) · huella f348f0c99d22
+[CRÍTICA] Token de GitHub · src/client.py:1 · en historial (commit 0f3f30c40ff19ba97dea70f82d2885da1fa81500, dev, 2026-12-12) · huella f348f0c99d22
 
 Un secreto confirmado en git (en HEAD o en el historial) sigue expuesto para quien clone el repo:
 rótalo (cámbialo en el proveedor) aunque ya lo hayas quitado de tus archivos locales.
@@ -157,9 +157,21 @@ Se evalúan incluso cuando un archivo supera `--max-mb`, evitando que volcados o
 
 ---
 
+## Comprobar una corrección sin alterar el código
+
+Sanigit informa de los hallazgos. La corrección del código es manual. La herramienta no edita tus fuentes, no prepara cambios ni reescribe commits.
+
+1. Ejecuta `sanigit . --sin-huella` para revisar el disco, `HEAD` y el historial. Para obtener JSON sin crear archivos, añade `--json -`.
+2. Si identificas un secreto real, revócalo o rótalo en el proveedor. Corrige solo el código afectado y ejecuta las pruebas del proyecto.
+3. Revisa los cambios con `git diff`. Una vez preparados, ejecuta `sanigit . --staged` para comprobar lo que entraría en el commit. Una corrección local puede dejar un hallazgo en `HEAD` o en el historial.
+
+**Cambio de compatibilidad en las exportaciones.** Usa nombres nuevos y distintos para los dos informes. Si ya existe el destino, incluso si es un enlace, Sanigit devuelve `3` y conserva el original. También rechaza destinos dentro de los metadatos de Git. Evita redirigir la salida con `>` a archivos que quieras conservar. El intérprete de comandos puede vaciarlos antes de iniciar Sanigit.
+
 ## Recetas listas para CI/CD y Git Hooks
 
 ### Hook local `.git/hooks/pre-commit`
+
+El hook admite el índice normal de Git y los índices temporales de `git commit -a` y `git commit --only`. Si se indica un índice externo o personalizado que no puede validar, la auditoría se detiene con código `3`.
 
 Guarda este script en `.git/hooks/pre-commit` y dale permisos de ejecución (`chmod +x .git/hooks/pre-commit`) para bloquear commits locales con hallazgos de gravedad `ALTA` o `CRÍTICA` en lo que estás por commitear (índice / staged). El modo `--staged` detecta un secreto que hayas agregado con `git add` aunque después lo hayas borrado o limpiado del disco:
 
@@ -237,8 +249,8 @@ sanigit [-h] [--solo-actual] [--staged] [--umbral {low,medium,high,critical}]
 | `--solo-actual` | `False` | Omite el escaneo del historial de commits y revisa solo la versión actual (disco + `HEAD`). |
 | `--staged` | `False` | Audita solo el contenido del índice (`git add`), pensado para hooks `pre-commit`: detecta secretos staged aunque ya hayan sido borrados del disco. Requiere un repositorio git con índice. |
 | `--umbral` | `low` | Gravedad mínima (`low`, `medium`, `high`, `critical`) que se imprime, se exporta y activa el código de salida `1`. |
-| `--json RUTA` | — | Escribe el informe filtrado por `--umbral` en JSON UTF-8. Si `RUTA` es `-`, escribe el JSON en `stdout` y envía el reporte humano a `stderr`. |
-| `--csv RUTA` | — | Escribe los hallazgos filtrados por `--umbral` en CSV (`utf-8-sig` en disco para compatibilidad con Excel, sanitizado contra *Formula Injection*). Si `RUTA` es `-`, escribe en `stdout` y redirige el texto humano a `stderr`. |
+| `--json RUTA` | — | Crea un archivo nuevo JSON UTF-8 con el informe filtrado por `--umbral`. Con `-`, escribe el JSON en `stdout` y envía el reporte humano a `stderr`. |
+| `--csv RUTA` | — | Crea un archivo nuevo CSV filtrado por `--umbral` (`utf-8-sig` en disco para Excel, sanitizado contra *Formula Injection*). Con `-`, escribe en `stdout` y envía el reporte humano a `stderr`. |
 | `--max-mb FLOAT` | `5` | Tamaño máximo en MB para inspeccionar el contenido de un archivo o blob (`> 0`). Los archivos mayores se registran en `omitidos_por_tamano`, siguen evaluándose por nombre/ruta y **hacen que la ejecución termine con código `1`** (evita evasión por tamaño) salvo que uses `--permitir-omitidos`. |
 | `--excluir PATRON` | `[]` | Excluye rutas que coincidan con el patrón (`fnmatch`, repetible). Un patrón sin `/` aplica en cualquier nivel como en `.gitignore` (`--excluir fixtures` excluye `fixtures/`, `src/fixtures/`…); con `/` se ancla a la raíz (`tests/*`). En Windows y macOS no distingue mayúsculas. |
 | `--fallar-si-omitidos` | `True` | Ya es el comportamiento por defecto; se conserva por compatibilidad con scripts existentes. |
@@ -308,7 +320,7 @@ $ sanigit . --umbral high --json - | jq '{herramienta, resumen, primer_hallazgo:
 | :---: | --- | --- |
 | `0` | `SALIDA_LIMPIA` | Auditoría completada sin hallazgos con gravedad igual o superior a `--umbral` (o ejecución de `--help` / `--version`). |
 | `1` | `SALIDA_HALLAZGOS` | Se detectó al menos un hallazgo con gravedad igual o superior a `--umbral`, o algún archivo quedó sin revisar por dentro por superar `--max-mb` (salvo `--permitir-omitidos`). |
-| `2` | `SALIDA_USO` | Error de uso o argumentos inválidos (carpeta inexistente, `--max-mb <= 0`, `--umbral` inválido, `--json -` junto con `--csv -`, o `--fallar-si-omitidos` junto con `--permitir-omitidos`). |
+| `2` | `SALIDA_USO` | Error de uso o argumentos inválidos (carpeta inexistente, `--max-mb` no positivo o no finito, `--umbral` inválido, mismo destino para JSON y CSV, o `--fallar-si-omitidos` junto con `--permitir-omitidos`). |
 | `3` | `SALIDA_FALLA` | Falla de Git (`git` ausente en `PATH`, repositorio corrupto, error de permisos/propiedad, fallo de red al clonar una URL) o de sistema (por ejemplo, no se pudo escribir `--json`/`--csv` en la ruta indicada). |
 
 ---
