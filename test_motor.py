@@ -32,6 +32,13 @@ class Contexto(unittest.TestCase):
         self.assertFalse(reglas(REF + b" // sanigit:ignore"))
         self.assertIn("browser-ai", reglas(b"dangerouslyAllow" + b"Browser: true"))
         self.assertIn("browser-baas", reglas(b"serviceRole" + b"Key:'literal-inerte'"))
+        self.assertIn("browser-baas", reglas(b'database_url: "host=prod.db password=secreto-real"', "Panel.vue"))
+        self.assertFalse(
+            reglas(
+                b"const labels = { private_key: 'Llave privada', supabase_service_role: 'Llave service_role de Supabase' }",
+                "Panel.vue",
+            )
+        )
 
     def test_ia_en_navegador(self):
         datos = b"openai " + b"sk-" + b"z" * 22
@@ -66,6 +73,30 @@ class Contexto(unittest.TestCase):
         ejemplo = b"whsec_" + b"synthetic_test_only_0000"
         self.assertFalse(reglas(ejemplo))
         self.assertIn("stripe-webhook", reglas(ejemplo + b"1"))
+
+    def test_valores_publicos_ejemplos_y_api_evaluar_archivo(self):
+        g_key = b"AIzaSy" + b"FAKEsanigitMotorPublic00" + b"0" * 12
+        self.assertEqual(
+            reglas(b'const fb = { apiKey: "' + g_key + b'", authDomain: "demo.firebaseapp.com" };\n'),
+            {"firebase-web-api-key": "low"},
+        )
+        self.assertEqual(
+            reglas(b'const m = useJsApiLoader({ googleMapsApiKey: "' + g_key + b'" });\n'),
+            {"google-maps-api-key": "medium"},
+        )
+        self.assertFalse(reglas(b"DATABASE_URL=postgresql://user:password@db.example.com:5432/app\n", "README.md"))
+        self.assertFalse(reglas(b'DOC="-----BEGIN ' + b'PRIVATE KEY-----\\n..."\n', "README.md"))
+        self.assertEqual(reglas(b"SQLite format 3\0" + b"\0" * 32, "cache.bin"), {"database-header": "high"})
+        self.assertTrue(any(r["regla"] == "browser-store-scoped" for r in sg.clasificar_ruta("perfil/Cookies")))
+        self.assertTrue(any(r["regla"] == "browser-default-dir" for r in sg.clasificar_ruta("navegador/Default/Preferences")))
+
+        env_pub = sg.evaluar_archivo(b"VITE_SUPABASE_URL=https://demo.supabase.co\n", ".env")
+        self.assertEqual([(f["regla"], f["gravedad"]) for f in env_pub["ruta"]], [("env-file", "medium")])
+        mp_tok = b"APP_USR-12345678901-123456-" + b"ab12" * 8 + b"-9876543"
+        capturas = {}
+        env_crit = sg.evaluar_archivo(b"MP=" + mp_tok + b"\n", ".env", todos_valores=capturas)
+        self.assertEqual([(f["regla"], f["gravedad"]) for f in env_crit["ruta"]], [("env-file", "critical")])
+        self.assertIn((1, "mercadopago_access_token"), capturas)
 
 
 class Archivos(unittest.TestCase):

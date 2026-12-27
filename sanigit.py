@@ -81,8 +81,10 @@ CARPETAS_OMITIDAS = {".git", "node_modules", ".venv", "venv", ".tox", ".mypy_cac
 GENERICA = "generic_secret_assignment"
 PALABRAS = rb"(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|CRYPTO_?KEY|PRIVATE_?KEY|ACCESS_?KEY)"
 SUFIJOS_NO_SECRETO = (
-    rb"(?:ERROR|MSG|MESSAGE|LABEL|TITLE|HINT|HELP|PLACEHOLDER|PROMPT|REGEX|PATTERN|POLICY|"
-    rb"DESC|DESCRIPTION|HEADER|URL|URI|PATH|FILE|DIR|TIMEOUT|TTL|LEN|LENGTH|COUNT|ENABLED|DISABLED|MODE)"
+    rb"(?:ERROR|ERR|MSG|MESSAGE|HINT|LABEL|TITLE|TEXT|PROMPT|PLACEHOLDER|REGEX|PATTERN|FIELD|COLUMN|PARAM|"
+    rb"NAME|KEY_NAME|ENV_VAR|VAR|TYPE|KIND|FORMAT|POLICY|RULE|MIN|MAX|LIMIT|RESET|CHANGED|EXPIRED|REQUIRED|"
+    rb"INVALID|MISMATCH|HELP|DOC|DESC|DESCRIPTION|HEADER|URL|URI|PATH|FILE|DIR|TIMEOUT|TTL|LEN|LENGTH|COUNT|"
+    rb"ENABLED|DISABLED|MODE)"
 )
 ENTROPIA_MINIMA = 3.0
 MARCADOR = re.compile(
@@ -107,7 +109,7 @@ PASSPHRASE_SEPARADORES = re.compile(rb"^[A-Za-z]+(?:[-_.][A-Za-z]+){2,}$")
 SUFIJOS_CONFIG = (".properties", ".yml", ".yaml", ".ini", ".conf", ".cfg", ".env", ".toml", ".json", ".jsonc", ".xml")
 FRONT_PUBLICAS = (
     rb"(?:ANON_?KEY|PUBLISHABLE_?KEY|PUBLIC_?KEY|PUBLIC_?(?:API_?KEY|TOKEN)|SITE_?KEY|FIREBASE_API_?KEY|"
-    rb"CLIENT_?ID|MEASUREMENT_?ID|POSTHOG|SENTRY_?DSN)"
+    rb"CLIENT_?ID|MEASUREMENT_?ID|POSTHOG|SENTRY_?DSN|MAPS?_(?:API_?)?KEY)"
 )
 FRONT_SUFIJOS_PUBLICOS = (
     rb"(?:MODEL|URI|ENDPOINT|HOST|REGION|VERSION|ENABLED|DISABLED|FLAG|TIMEOUT|TTL|LENGTH|HEADER|PATH|MODE)"
@@ -177,6 +179,9 @@ class ReglaContenido:
     binario: bool = False  # También se busca dentro de archivos binarios.
     entropia: Optional[float] = None  # El grupo «value» debe parecer aleatorio.
     solo_config: bool = False  # Solo en archivos de configuración.
+    marcar: bool = False  # Elegible para verificación opt-in de claves vivas en memoria.
+    capturar: bool = False  # Elegible para huella/enmascarado de secreto sustituible en Vigía.
+    solo_binario: bool = False  # Solo aplica cuando el contenido es binario (p. ej. cabeceras SQLite/Access).
 
 
 # Reglas que necesitan conocer el archivo. Solo indicios estáticos.
@@ -186,8 +191,28 @@ _CODIGO_WEB = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
 _SERVIDOR = {"api", "functions", "workers", "server", "backend", "scripts", "edge-functions"}
 _AGENTES = {".mcp.json", "mcp.json", "opencode.json", "opencode.jsonc", ".claude.json",
             "claude_desktop_config.json", ".aider.conf.yml", "settings.local.json", "auth.json"}
+_AGENTES_ACOTADOS = {"auth.json", ".credentials.json"}
+_CARPETAS_AGENTE = (".cursor", ".claude", ".opencode", ".hermes", ".codex", ".continue")
 _PRIVADOS_AGENTE = (".claude/settings.local.json", ".aider.conf.yml", "claude_desktop_config.json")
 _MP = rb"-[0-9]{10,20}-[0-9]{6}-[a-f0-9]{32}-[0-9]{6,12}(?![\w-])"
+_PATRON_JWT = re.compile(rb"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+_PATRON_GOOGLE_KEY = re.compile(rb"AIzaSy[A-Za-z0-9_-]{30,}")
+_PATRON_MP_TEST = re.compile(rb"(?<![\w-])TEST" + _MP)
+_PATRON_STRIPE_PUBLICABLE = re.compile(rb"(?<![A-Za-z0-9_])pk_(?:test|live)_[A-Za-z0-9]{10,}")
+_CAMPOS_FIREBASE = re.compile(rb"authDomain|firebaseapp\.com|messagingSenderId|firebasestorage\.app")
+_CONTEXTO_MAPS = re.compile(
+    rb"(?i)maps\.googleapis|google\.maps|react-google-maps|@vis\.gl/react-google-maps|"
+    rb"GoogleMap|useJsApiLoader|LoadScript|places_?api|maps_?(?:api_?)?key"
+)
+_VENTANA_CONTEXTO = 400
+_PALABRA_EJEMPLO = re.compile(
+    rb"(?i)^(?:clave|contrase(?:n|\xc3\xb1)a|password|passwd|pass|pwd|pw|secret|secreto|usuario|user|username|"
+    rb"root|admin|changeme|example|ejemplo|tu[-_]?clave|(?:your|my|db)[-_]?(?:db[-_]?)?pass(?:word)?|"
+    rb"x{3,}|\*{3,}|\.{3,})$"
+)
+_ENTRE_CORCHETES = re.compile(rb"^(?:\[[^\]]*\]|<[^>]*>|\{\{?[^}]*\}?\}|%[^%]+%)$")
+_HOST_EJEMPLO = re.compile(rb"@(?:[\w-]+\.)*?example\.(?:com|org|net)(?=[:/\"'\s?#]|$)", re.IGNORECASE)
+_TIPOS_TS = {b"string", b"number", b"boolean", b"any", b"unknown", b"undefined", b"string;", b"string | undefined"}
 _PUBLICA_WEB = rb"\b(?:import\.meta\.env|process\.env)\.(?:VITE|NEXT_PUBLIC|REACT_APP|EXPO_PUBLIC|NUXT_PUBLIC|PUBLIC)_"
 _EN_NAVEGADOR = (
     ReglaContenido("browser-admin-ref", "admin_password_browser", "high",
@@ -215,9 +240,12 @@ _TABLA_CRITICA = re.compile(rb"token|payment|pago|secret|password|contrase|crede
 _TABLA_PERSONAL = re.compile(rb"user|usuario|profile|perfil|cliente?|customer|code|codigo|key|transac|cuenta|account|subscription|suscrip|message|mensaje|address|direcci|phone|telefono|contact|lead|patient|paciente|medical|admin|employee|empleado")
 
 
-def _sql_sin_comentarios(datos: bytes) -> bytes:
+def sql_sin_comentarios(datos: bytes) -> bytes:
     # Conservar los offsets para línea, baseline e ignore. Una consulta no prueba el estado del servidor.
     return re.sub(rb"(?s)/\*.*?\*/|--[^\r\n]*|'(?:''|[^'])*'", lambda m: b" " * len(m[0]), datos)
+
+
+_sql_sin_comentarios = sql_sin_comentarios
 
 
 def _politicas(datos: bytes):
@@ -259,24 +287,87 @@ def _rol_jwt(valor: bytes):
     return None
 
 
-def _coincidencias(datos: bytes, ruta: str) -> Iterator[Tuple[ReglaContenido, int, int, int]]:
+def _limites_linea(datos: bytes, inicio: int, fin: int) -> Tuple[int, int]:
+    ini = datos.rfind(b"\n", 0, inicio) + 1
+    fin_l = datos.find(b"\n", fin)
+    return ini, len(datos) if fin_l < 0 else fin_l
+
+
+def _es_firebase_web_key(datos: bytes, inicio: int, fin: int) -> bool:
+    ini_l, fin_l = _limites_linea(datos, inicio, fin)
+    if b"firebase" in datos[ini_l:fin_l].lower():
+        return True
+    return bool(_CAMPOS_FIREBASE.search(datos, max(0, inicio - _VENTANA_CONTEXTO), min(len(datos), fin + _VENTANA_CONTEXTO)))
+
+
+def _es_google_maps_key(datos: bytes, inicio: int, fin: int) -> bool:
+    ini_l, fin_l = _limites_linea(datos, inicio, fin)
+    if b"map" in datos[ini_l:fin_l].lower():
+        return True
+    return bool(_CONTEXTO_MAPS.search(datos, max(0, inicio - _VENTANA_CONTEXTO), min(len(datos), fin + _VENTANA_CONTEXTO)))
+
+
+def _es_credencial_ejemplo(datos: bytes, desde: int, hasta: int) -> bool:
+    valor = datos[desde:hasta]
+    if len(valor) < 4 or _PALABRA_EJEMPLO.match(valor) or _ENTRE_CORCHETES.match(valor) or MARCADOR.match(valor):
+        return True
+    return bool(_HOST_EJEMPLO.match(datos, hasta, hasta + 200))
+
+
+def _es_valor_publico(datos: bytes, desde: int, hasta: int) -> bool:
+    valor = datos[desde:hasta].strip(b"\"'\x60")
+    if _PATRON_JWT.fullmatch(valor):
+        return _rol_jwt(valor) == "anon"
+    if _PATRON_MP_TEST.fullmatch(valor):
+        return True
+    if _PATRON_GOOGLE_KEY.fullmatch(valor):
+        return _es_firebase_web_key(datos, desde, hasta) or _es_google_maps_key(datos, desde, hasta)
+    return bool(_PATRON_STRIPE_PUBLICABLE.fullmatch(valor))
+
+
+def _contiene_valor_publico(datos: bytes, desde: int, hasta: int) -> bool:
+    for patron in (_PATRON_JWT, _PATRON_MP_TEST, _PATRON_GOOGLE_KEY, _PATRON_STRIPE_PUBLICABLE):
+        for coincidencia in patron.finditer(datos, desde, hasta):
+            if _es_valor_publico(datos, coincidencia.start(), coincidencia.end()):
+                return True
+    return False
+
+
+def _es_ruta_agente(partes: List[str]) -> bool:
+    nombre = partes[-1]
+    if nombre in _AGENTES_ACOTADOS:
+        return any(carpeta in _CARPETAS_AGENTE for carpeta in partes[:-1])
+    return nombre in _AGENTES
+
+
+def _coincidencias(
+    datos: bytes,
+    ruta: str,
+    *,
+    binario_forzado: Optional[bool] = None,
+    solo_reglas_contenido: bool = False,
+) -> Iterator[Tuple[ReglaContenido, int, int, int]]:
     """Posiciones sobre el contenido normalizado, antes de agrupar por línea."""
-    binario, config = es_binario(datos), es_config(ruta)
+    binario = es_binario(datos) if binario_forzado is None else binario_forzado
+    config = es_config(ruta)
     partes = ruta.replace("\\", "/").casefold().split("/")
     nombre = partes[-1]
-    web = (not binario and nombre.endswith(_CODIGO_WEB) and not _SERVIDOR.intersection(partes[:-1])
+    es_agente = _es_ruta_agente(partes)
+    web = (not solo_reglas_contenido and not binario and nombre.endswith(_CODIGO_WEB)
+           and not _SERVIDOR.intersection(partes[:-1])
            and ".server." not in nombre and not datos.lstrip().startswith((b'"use server"', b"'use server'")))
     reglas = REGLAS_CONTENIDO
-    if web:
-        reglas += _EN_NAVEGADOR
-    if nombre in _AGENTES:
-        reglas += (_CONFIG_IA,)
-    if nombre.endswith(".sql") and not binario:
-        yield from _politicas(datos)
-    if web and re.search(rb"(?i)gemini|openai|anthropic|groq|google/genai|google/generative-ai|chat/completions|generativelanguage", datos):
-        reglas += (_IA_LITERAL,)
+    if not solo_reglas_contenido:
+        if web:
+            reglas += _EN_NAVEGADOR
+        if es_agente:
+            reglas += (_CONFIG_IA,)
+        if nombre.endswith(".sql") and not binario:
+            yield from _politicas(datos)
+        if web and re.search(rb"(?i)gemini|openai|anthropic|groq|google/genai|google/generative-ai|chat/completions|generativelanguage", datos):
+            reglas += (_IA_LITERAL,)
     for regla in reglas:
-        if (binario and not regla.binario) or (regla.solo_config and not config):
+        if (binario and not regla.binario) or (not binario and regla.solo_binario) or (regla.solo_config and not config):
             continue
         for m in regla.patron.finditer(datos):
             if regla.id == "assignment-quoted" and _clave_con_sufijo_no_secreto(m):
@@ -285,10 +376,26 @@ def _coincidencias(datos: bytes, ruta: str) -> Iterator[Tuple[ReglaContenido, in
             valor = m[grupo]
             if regla.entropia is not None and (not grupo or not parece_aleatorio(valor, regla.entropia)):
                 continue
-            if regla.id in ("agent-literal", "assignment-config", "assignment-quoted") and nombre in _AGENTES:
+            if regla.id in ("agent-literal", "assignment-config", "assignment-quoted") and es_agente:
                 if valor.startswith((b"env:", b"file:", b"Bearer $", b"Bearer {")):
                     continue
-            if regla.id == "frontend-bundle-secret" and valor in (b"string", b"boolean", b"number", b"unknown"):
+            if (
+                regla.id == "browser-baas"
+                and b" " in valor
+                and not re.search(rb"(?i)-----BEGIN\s|://|=|^Bearer\s+\S+$", valor)
+            ):
+                continue
+            if regla.id == "connection-password":
+                if not binario and _es_credencial_ejemplo(datos, *m.span(grupo)):
+                    continue
+                actual = replace(regla, categoria="jfrog_artifactory") if m.group(0).lower().startswith(b"https://") else regla
+                yield actual, m.start(), *m.span(grupo)
+                continue
+            if regla.id == "frontend-bundle-secret" and (
+                valor.strip() in _TIPOS_TS or (not binario and _es_valor_publico(datos, *m.span(grupo)))
+            ):
+                continue
+            if regla.categoria == GENERICA and not binario and _contiene_valor_publico(datos, *m.span(grupo)):
                 continue
             actual = regla
             if regla.id == "stripe-webhook" and valor == b"whsec_" + b"synthetic_test_only_0000":
@@ -296,31 +403,41 @@ def _coincidencias(datos: bytes, ruta: str) -> Iterator[Tuple[ReglaContenido, in
             if regla.id == "jwt":
                 rol = _rol_jwt(valor)
                 if rol == "anon":
-                    actual = replace(regla, id="supabase-anon", categoria="supabase_anon_key", gravedad="low")
+                    actual = replace(regla, id="supabase-anon", categoria="supabase_anon_key",
+                                     gravedad="low", marcar=False, capturar=False)
                 elif rol == "service_role":
-                    actual = replace(regla, id="supabase-service", categoria="supabase_service_role", gravedad="critical")
-            if web and (regla.categoria == "google_api_key" or (
-                    regla.id == "browser-ai-literal" and valor.startswith(b"AIza"))) and re.search(
-                    rb"authDomain|messagingSenderId|firebaseapp\.com|firebasestorage\.app",
-                    datos[max(0, m.start()-400):m.end()+400]):
-                continue
+                    actual = replace(regla, id="supabase-service", categoria="supabase_service_role",
+                                     gravedad="critical", marcar=True, capturar=True)
+            elif regla.id == "google-api-key" and not binario:
+                if _es_firebase_web_key(datos, m.start(), m.end()):
+                    actual = replace(regla, id="firebase-web-api-key", categoria="firebase_web_api_key",
+                                     gravedad="low", marcar=False, capturar=False)
+                elif _es_google_maps_key(datos, m.start(), m.end()):
+                    actual = replace(regla, id="google-maps-api-key", categoria="google_maps_api_key",
+                                     gravedad="medium", marcar=False, capturar=False)
+            elif regla.id == "browser-ai-literal" and valor.startswith(b"AIza"):
+                if _es_firebase_web_key(datos, m.start(), m.end()) or _es_google_maps_key(datos, m.start(), m.end()):
+                    continue
             yield actual, m.start(), *m.span(grupo)
 
 
 REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
     ReglaContenido("stripe-webhook", "stripe_webhook", "critical",
-                   re.compile(rb"(?<![\w-])whsec_[A-Za-z0-9_]{16,}"), binario=True),
+                   re.compile(rb"(?<![\w-])whsec_[A-Za-z0-9_]{16,}"), binario=True, capturar=True),
     ReglaContenido("mercadopago-access-token", "mercadopago_access_token", "critical",
-                   re.compile(rb"(?<![\w-])APP_USR" + _MP), binario=True),
+                   re.compile(rb"(?<![\w-])APP_USR" + _MP), binario=True, marcar=True, capturar=True),
     ReglaContenido("mercadopago-test-token", "mercadopago_access_token", "low",
                    re.compile(rb"(?<![\w-])TEST" + _MP), binario=True),
     ReglaContenido("supabase-secret", "supabase_service_role", "critical",
-                   re.compile(rb"(?<![\w-])sb_secret_[\w-]{20,}"), binario=True),
+                   re.compile(rb"(?<![\w-])sb_secret_[\w-]{20,}"), binario=True, capturar=True),
     ReglaContenido(
         "private-key-header",
         "private_key",
         "critical",
-        re.compile(rb"-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----"),
+        re.compile(
+            rb"-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----"
+            rb"(?=(?:\\+[rn]|[\s\"',+])*(?:[A-Za-z-]+:[^\r\n]*(?:\\+[rn]|[\s\"',+])+)*[A-Za-z0-9+/_-]{16})"
+        ),
         binario=True,
     ),
     ReglaContenido(
@@ -353,6 +470,8 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         "critical",
         re.compile(rb"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})"),
         binario=True,
+        marcar=True,
+        capturar=True,
     ),
     ReglaContenido(
         "anthropic-key",
@@ -360,6 +479,8 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         "critical",
         re.compile(rb"(?<![A-Za-z0-9_-])sk-ant-(?:api|admin|sid)\d{2}-[A-Za-z0-9_-]{40,200}(?![A-Za-z0-9_-])"),
         binario=True,
+        marcar=True,
+        capturar=True,
     ),
     ReglaContenido(
         "stripe-secret-key",
@@ -367,6 +488,8 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         "critical",
         re.compile(rb"(?<![A-Za-z0-9_])(?:sk|rk)_live_[0-9A-Za-z]{24,120}(?![A-Za-z0-9_])"),
         binario=True,
+        marcar=True,
+        capturar=True,
     ),
     ReglaContenido(
         "supabase-access-token",
@@ -374,6 +497,8 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         "critical",
         re.compile(rb"(?<![A-Za-z0-9_])sbp_[a-f0-9]{40}(?![A-Za-z0-9_])"),
         binario=True,
+        marcar=True,
+        capturar=True,
     ),
     ReglaContenido(
         "openai-key",
@@ -384,6 +509,8 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
             rb"(?![A-Za-z0-9_-])"
         ),
         binario=True,
+        marcar=True,
+        capturar=True,
     ),
     ReglaContenido(
         "google-api-key",
@@ -391,6 +518,8 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         "critical",
         re.compile(rb"(?<![A-Za-z0-9_-])AIzaSy[A-Za-z0-9_-]{30,}"),
         binario=True,
+        marcar=True,
+        capturar=True,
     ),
     ReglaContenido(
         "google-oauth-secret",
@@ -398,6 +527,7 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         "critical",
         re.compile(rb"(?<![A-Za-z0-9_-])GOCSPX-[A-Za-z0-9_-]{20,}"),
         binario=True,
+        capturar=True,
     ),
     ReglaContenido(
         "jfrog-artifactory",
@@ -405,6 +535,7 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         "critical",
         re.compile(rb"(?<![A-Za-z0-9])AKCp[A-Za-z0-9]{20,}"),
         binario=True,
+        capturar=True,
     ),
     ReglaContenido(
         "gitlab-token",
@@ -413,6 +544,7 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         re.compile(rb"(?<![A-Za-z0-9_-])glpat-(?P<value>[A-Za-z0-9_-]{20})(?![A-Za-z0-9_-])"),
         binario=True,
         entropia=3.0,
+        capturar=True,
     ),
     ReglaContenido(
         "digitalocean-token",
@@ -421,6 +553,7 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         re.compile(rb"(?<![A-Za-z0-9_])do[opr]_v1_(?P<value>[a-f0-9]{64})(?![A-Za-z0-9_])"),
         binario=True,
         entropia=3.0,
+        capturar=True,
     ),
     ReglaContenido(
         "shopify-token",
@@ -429,6 +562,7 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         re.compile(rb"(?<![A-Za-z0-9_])shp(?:at|ca|pa|ss)_(?P<value>[a-fA-F0-9]{32})(?![A-Za-z0-9_])"),
         binario=True,
         entropia=3.0,
+        capturar=True,
     ),
     ReglaContenido(
         "azure-storage-key",
@@ -446,6 +580,8 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         "critical",
         re.compile(rb"(?<![0-9A-Za-z_-])\d{8,10}:AA[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])"),
         binario=True,
+        marcar=True,
+        capturar=True,
     ),
     ReglaContenido(
         "huggingface-token",
@@ -453,6 +589,8 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         "critical",
         re.compile(rb"(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{34,120}(?![A-Za-z0-9_])"),
         binario=True,
+        marcar=True,
+        capturar=True,
     ),
     ReglaContenido(
         "sendgrid-key",
@@ -460,6 +598,7 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         "critical",
         re.compile(rb"(?<![A-Za-z0-9_.-])SG\.[A-Za-z0-9_-]{16,64}\.[A-Za-z0-9_-]{32,128}(?![A-Za-z0-9_-])"),
         binario=True,
+        capturar=True,
     ),
     ReglaContenido(
         "npm-token",
@@ -467,6 +606,8 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         "critical",
         re.compile(rb"(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{36}(?![A-Za-z0-9_])"),
         binario=True,
+        marcar=True,
+        capturar=True,
     ),
     ReglaContenido(
         "pypi-token",
@@ -474,6 +615,7 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         "critical",
         re.compile(rb"(?<![A-Za-z0-9_-])pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}(?![A-Za-z0-9_-])"),
         binario=True,
+        capturar=True,
     ),
     ReglaContenido(
         "groq-key",
@@ -481,6 +623,8 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         "critical",
         re.compile(rb"(?<![A-Za-z0-9_])gsk_[A-Za-z0-9]{48,120}(?![A-Za-z0-9_])"),
         binario=True,
+        marcar=True,
+        capturar=True,
     ),
     ReglaContenido(
         "polar-token",
@@ -488,6 +632,7 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         "critical",
         re.compile(rb"(?<![A-Za-z0-9_])polar_(?:oat|pat|sk)_[A-Za-z0-9_]{20,120}(?![A-Za-z0-9_])"),
         binario=True,
+        capturar=True,
     ),
     ReglaContenido(
         "connection-password",
@@ -495,6 +640,7 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         "critical",
         re.compile(rb"(?i)(?:" + ESQUEMA_BD + rb"|" + ARTIFACTORY + rb")" + USERINFO),
         entropia=0.0,
+        capturar=True,
     ),
     ReglaContenido(
         "frontend-bundle-secret",
@@ -520,6 +666,7 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         "critical",
         re.compile(rb"(?<![A-Za-z0-9])xox[abeoprs]-[A-Za-z0-9-]{10,}"),
         binario=True,
+        capturar=True,
     ),
     ReglaContenido(
         "slack-webhook",
@@ -532,7 +679,7 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         "jwt",
         "jwt",
         "high",
-        re.compile(rb"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+        _PATRON_JWT,
         binario=True,
     ),
     # Prefijos cortos y genéricos (SK, key-): sin entropía darían demasiados falsos positivos.
@@ -543,6 +690,7 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         re.compile(rb"(?<![A-Za-z0-9_])SK(?P<value>[0-9a-fA-F]{32})(?![A-Za-z0-9_])"),
         binario=True,
         entropia=3.0,
+        capturar=True,
     ),
     ReglaContenido(
         "mailgun-api-key",
@@ -551,6 +699,15 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
         re.compile(rb"(?<![A-Za-z0-9_-])key-(?P<value>[0-9a-f]{32})(?![A-Za-z0-9_-])"),
         binario=True,
         entropia=3.0,
+        capturar=True,
+    ),
+    ReglaContenido(
+        "database-header",
+        "database",
+        "high",
+        re.compile(rb"\A(?:SQLite format 3\0|\x00\x01\x00\x00Standard (?:Jet|ACE) DB)"),
+        binario=True,
+        solo_binario=True,
     ),
     ReglaContenido(
         "assignment-env",
@@ -596,6 +753,8 @@ DESCRIPCION_CATEGORIA = {
     "mercadopago_access_token": "Token de Mercado Pago (producción o pruebas)",
     "supabase_service_role": "Credencial privilegiada de Supabase",
     "supabase_anon_key": "Clave anónima de Supabase. Revisar las políticas RLS",
+    "firebase_web_api_key": "Configuración web de Firebase (pública)",
+    "google_maps_api_key": "Llave de Google Maps para navegador (restringir por dominio)",
     "admin_password_browser": "Acceso administrativo en el navegador",
     "ai_key_browser": "Acceso a servicios de IA desde el navegador",
     "baas_privileged": "Configuración privada en el cliente",
@@ -699,7 +858,7 @@ def es_config(ruta: str) -> bool:
     return nombre.endswith(SUFIJOS_CONFIG) or nombre.startswith(".env")
 
 
-def _normalizar_unicode(datos: bytes) -> bytes:
+def normalizar_unicode(datos: bytes) -> bytes:
     """Convierte texto Unicode (BOM UTF-8/UTF-16 o UTF-16 sin BOM) a UTF-8 para no perder
     secretos en archivos guardados con otra codificación. Devuelve los bytes sin cambios
     si no detecta Unicode con NULs."""
@@ -717,8 +876,11 @@ def _normalizar_unicode(datos: bytes) -> bytes:
     return datos
 
 
+_normalizar_unicode = normalizar_unicode
+
+
 def es_binario(datos: bytes) -> bool:
-    return b"\0" in datos[:8000]
+    return b"\0" in datos
 
 
 # Clave aleatoria por ejecución: la huella es estable dentro de un mismo informe, pero no se puede
@@ -764,39 +926,70 @@ def escanear_contenido(datos: bytes, ruta: str = "", sal: Optional[str] = None) 
     return _escanear(datos, ruta, sal)[0]
 
 
-def _escanear(datos: bytes, ruta: str, sal: Optional[str]) -> Tuple[List[Dict], int]:
-    """Como escanear_contenido, pero devuelve también cuántos hallazgos suprimió «sanigit:ignore»."""
-    datos = _normalizar_unicode(datos)
-    binario = es_binario(datos)
+def evaluar_contenido(
+    datos: bytes,
+    ruta: str = "",
+    *,
+    ruta_base: Optional[str] = None,
+    sal: Optional[str] = None,
+    ids_baseline: Optional[Set[str]] = None,
+    binario: Optional[bool] = None,
+    solo_reglas_contenido: bool = False,
+    valores_marcados: Optional[Dict[Tuple[Optional[int], str], List[bytes]]] = None,
+    todos_valores: Optional[Dict[Tuple[Optional[int], str], List[bytes]]] = None,
+) -> Tuple[List[Dict], int, int]:
+    """Evalúa un contenido en memoria y devuelve (filas, suprimidos, ignorados_baseline)."""
+    if ids_baseline and sal is None:
+        raise ValueError("Para usar un baseline hace falta su sal.")
+    archivo_id = ruta_base if ruta_base is not None else ruta
+    datos_norm = datos if binario else normalizar_unicode(datos)
+    es_bin = es_binario(datos_norm) if binario is None else binario
     encontrados: Dict[Tuple[int, str, str], Dict] = {}
-    for regla, inicio, desde, hasta in _coincidencias(datos, ruta):
-        secreto = datos[desde:hasta]
+    marcados_offset: Dict[Tuple[int, str, str], List[bytes]] = {}
+    capturas_offset: Dict[Tuple[int, str, str], List[bytes]] = {}
+    for regla, inicio, desde, hasta in _coincidencias(
+        datos_norm, ruta, binario_forzado=es_bin, solo_reglas_contenido=solo_reglas_contenido
+    ):
+        secreto = datos_norm[desde:hasta]
         huella_secreto = huella(secreto)
         clave = (inicio, regla.categoria, huella_secreto)
         previo = encontrados.get(clave)
         if previo is None or ORDEN[regla.gravedad] > ORDEN[previo["gravedad"]]:
             nuevo: Dict = {"regla": regla.id, "gravedad": regla.gravedad, "huella": huella_secreto}
             if sal is not None:
-                nuevo["id"] = _id_base(sal, secreto, ruta, regla.id)
+                nuevo["id"] = _id_base(sal, secreto, archivo_id, regla.id)
             encontrados[clave] = nuevo
+        if valores_marcados is not None and regla.marcar:
+            marcados_offset.setdefault(clave, []).append(secreto)
+        if todos_valores is not None and (regla.marcar or regla.capturar):
+            capturas_offset.setdefault(clave, []).append(secreto)
     filas: Dict[Tuple[Optional[int], str, str], Dict] = {}
+    marcados_fila: Dict[Tuple[Optional[int], str, str], List[bytes]] = {}
+    capturas_fila: Dict[Tuple[Optional[int], str, str], List[bytes]] = {}
     linea, posicion = 1, 0
     for (inicio, categoria, huella_secreto), datos_regla in sorted(encontrados.items()):
-        linea += datos.count(b"\n", posicion, inicio)
+        linea += datos_norm.count(b"\n", posicion, inicio)
         posicion = inicio
-        linea_hallazgo = None if binario else linea
+        linea_hallazgo = None if es_bin else linea
         clave_fila = (linea_hallazgo, categoria, huella_secreto)
         previo = filas.get(clave_fila)
         if previo is None or ORDEN[datos_regla["gravedad"]] > ORDEN[previo["gravedad"]]:
             filas[clave_fila] = {"linea": linea_hallazgo, "categoria": categoria, **datos_regla}
+        clave_off = (inicio, categoria, huella_secreto)
+        if clave_off in marcados_offset:
+            marcados_fila.setdefault(clave_fila, []).extend(marcados_offset[clave_off])
+        if clave_off in capturas_offset:
+            capturas_fila.setdefault(clave_fila, []).extend(capturas_offset[clave_off])
     # En una misma línea, una categoría concreta describe mejor que la genérica, y service_account_key cubre private_key.
     lineas_concretas = {lin for (lin, cat, _) in filas if cat != GENERICA}
     lineas_cuenta_servicio = {lin for (lin, cat, _) in filas if cat == "service_account_key"}
     # «sanigit:ignore» en la línea del hallazgo lo descarta (solo en texto; en binarios no aplica).
-    marcadas = set() if binario else _lineas_con_marca(datos)
+    marcadas = set() if es_bin else _lineas_con_marca(datos_norm)
     resultado: List[Dict] = []
     suprimidos = 0
-    for (lin, cat, _), fila in filas.items():
+    ignorados = 0
+    for clave_fila, fila in filas.items():
+        lin, cat, _ = clave_fila
         if cat == GENERICA and lin in lineas_concretas:
             continue
         if cat == "private_key" and lin is not None and lin in lineas_cuenta_servicio:
@@ -804,8 +997,21 @@ def _escanear(datos: bytes, ruta: str, sal: Optional[str]) -> Tuple[List[Dict], 
         if lin is not None and lin in marcadas:
             suprimidos += 1
             continue
+        if ids_baseline and fila.get("id") in ids_baseline:
+            ignorados += 1
+            continue
         resultado.append(fila)
-    return resultado, suprimidos
+        if valores_marcados is not None and clave_fila in marcados_fila:
+            valores_marcados.setdefault((lin, cat), []).extend(marcados_fila[clave_fila])
+        if todos_valores is not None and clave_fila in capturas_fila:
+            todos_valores.setdefault((lin, cat), []).extend(capturas_fila[clave_fila])
+    return resultado, suprimidos, ignorados
+
+
+def _escanear(datos: bytes, ruta: str, sal: Optional[str]) -> Tuple[List[Dict], int]:
+    """Como escanear_contenido, pero devuelve también cuántos hallazgos suprimió «sanigit:ignore»."""
+    filas, suprimidos, _ = evaluar_contenido(datos, ruta, sal=sal)
+    return filas, suprimidos
 
 
 # ---------------------------------------------------------------------------
@@ -876,6 +1082,9 @@ CARPETAS_NAVEGADOR = (
     "opera",
     "profile",
     "profiles",
+    "perfil",
+    "perfiles",
+    "navegador",
     "puppeteer",
     "playwright",
     "selenium",
@@ -1719,21 +1928,151 @@ def _ruta_visible(ruta: str) -> str:
 
 
 def _es_paquete_zip(datos: Optional[bytes]) -> bool:
-    return bool(datos) and datos[:4] == b"PK\x03\x04"
+    return bool(datos) and datos[:4] in (b"PK\x03\x04", b"PK\x05\x06")
 
 
-def _hallazgos_de_ruta(
-    ruta: str, lugar: str, commit: Optional[str] = None, datos: Optional[bytes] = None
-) -> List[Hallazgo]:
-    hallazgos = []
+def _es_tar_por_firma(datos: Optional[bytes], ruta: str = "") -> bool:
+    return bool(datos) and not ruta.casefold().endswith(".key") and len(datos) >= 262 and datos[257:262] == b"ustar"
+
+
+def evaluar_ruta(
+    ruta: str,
+    datos: Optional[bytes] = None,
+    *,
+    ruta_base: Optional[str] = None,
+    hallazgos_contenido: Optional[List[Dict]] = None,
+    sal: Optional[str] = None,
+    ids_baseline: Optional[Set[str]] = None,
+) -> Tuple[List[Dict], int]:
+    """Evalúa reglas de ruta sobre un archivo o miembro y aplica calibración de .key y .env."""
+    if ids_baseline and sal is None:
+        raise ValueError("Para usar un baseline hace falta su sal.")
+    archivo_id = ruta_base if ruta_base is not None else ruta
+    candidatas: List[Dict] = []
     for f in clasificar_ruta(ruta):
         # Un «.key» que es un ZIP es una presentación de Keynote, no una llave privada.
         if f["regla"] == "key-suffix" and ruta.casefold().endswith(".key") and _es_paquete_zip(datos):
             continue
-        hallazgos.append(
-            Hallazgo(f["gravedad"], f["categoria"], f["regla"], ruta, lugar=lugar, commit=commit, detector="ruta")
+        candidatas.append(dict(f))
+    if candidatas and datos is not None and all(f["categoria"] == "env_file" for f in candidatas):
+        datos_norm = normalizar_unicode(datos)
+        if not es_binario(datos_norm):
+            contenido_ref = (
+                escanear_contenido(datos_norm, ruta) if hallazgos_contenido is None else hallazgos_contenido
+            )
+            if not any((item.get("gravedad") if isinstance(item, dict) else item.gravedad) in ("critical", "high")
+                       for item in contenido_ref):
+                for f in candidatas:
+                    f["gravedad"] = "medium"
+    filas: List[Dict] = []
+    ignorados = 0
+    for f in candidatas:
+        if sal is not None:
+            f["id"] = _id_base(sal, b"", archivo_id, f["regla"])
+        if ids_baseline and f.get("id") in ids_baseline:
+            ignorados += 1
+            continue
+        filas.append(f)
+    return filas, ignorados
+
+
+def evaluar_archivo(
+    datos: Optional[bytes],
+    ruta: str,
+    *,
+    ruta_base: Optional[str] = None,
+    sal: Optional[str] = None,
+    ids_baseline: Optional[Set[str]] = None,
+    fixtures: Optional[Dict[str, str]] = None,
+    todos_valores: Optional[Dict[Tuple[Optional[int], str], List[bytes]]] = None,
+) -> Dict:
+    """API pública en proceso para evaluar ruta y contenido de un archivo o miembro de paquete."""
+    archivo_id = ruta_base if ruta_base is not None else ruta
+    if datos is None:
+        filas_ruta, ign_ruta = evaluar_ruta(
+            ruta, None, ruta_base=archivo_id, sal=sal, ids_baseline=ids_baseline
         )
-    return hallazgos
+        return {
+            "ruta": filas_ruta,
+            "contenido": [],
+            "es_binario": False,
+            "reconocido_binario": False,
+            "suprimidos": 0,
+            "ignorados_baseline": ign_ruta,
+        }
+    if fixtures and archivo_id in fixtures and hashlib.sha256(datos).hexdigest() == fixtures[archivo_id]:
+        filas_ruta, ign_ruta = evaluar_ruta(
+            ruta, datos, ruta_base=archivo_id, hallazgos_contenido=[], sal=sal, ids_baseline=ids_baseline
+        )
+        es_bin_fix = es_binario(normalizar_unicode(datos))
+        return {
+            "ruta": filas_ruta,
+            "contenido": [],
+            "es_binario": es_bin_fix,
+            "reconocido_binario": es_bin_fix,
+            "suprimidos": 1,
+            "ignorados_baseline": ign_ruta,
+        }
+    datos_norm = normalizar_unicode(datos)
+    es_bin = es_binario(datos_norm)
+    # Evaluamos primero sin filtrar baseline para calibrar .env de forma idéntica con y sin baseline.
+    capturas_crudas: Optional[Dict[Tuple[Optional[int], str], List[bytes]]] = (
+        {} if todos_valores is not None else None
+    )
+    todos_cont, suprimidos, _ = evaluar_contenido(
+        datos_norm,
+        ruta,
+        ruta_base=archivo_id,
+        sal=sal,
+        ids_baseline=None,
+        binario=es_bin,
+        todos_valores=capturas_crudas,
+    )
+    filas_ruta, ign_ruta = evaluar_ruta(
+        ruta,
+        datos,
+        ruta_base=archivo_id,
+        hallazgos_contenido=todos_cont,
+        sal=sal,
+        ids_baseline=ids_baseline,
+    )
+    if ids_baseline:
+        filas_cont = [f for f in todos_cont if f.get("id") not in ids_baseline]
+        ign_cont = len(todos_cont) - len(filas_cont)
+        if todos_valores is not None and capturas_crudas:
+            activos = {(f["linea"], f["categoria"]) for f in filas_cont}
+            for clave_cap, lista_cap in capturas_crudas.items():
+                if clave_cap in activos:
+                    todos_valores.setdefault(clave_cap, []).extend(lista_cap)
+    else:
+        filas_cont = todos_cont
+        ign_cont = 0
+        if todos_valores is not None and capturas_crudas:
+            for clave_cap, lista_cap in capturas_crudas.items():
+                todos_valores.setdefault(clave_cap, []).extend(lista_cap)
+    return {
+        "ruta": filas_ruta,
+        "contenido": filas_cont,
+        "es_binario": es_bin,
+        "reconocido_binario": bool(es_bin and todos_cont),
+        "suprimidos": suprimidos,
+        "ignorados_baseline": ign_ruta + ign_cont,
+    }
+
+
+def _hallazgos_de_ruta(
+    ruta: str,
+    lugar: str,
+    commit: Optional[str] = None,
+    datos: Optional[bytes] = None,
+    *,
+    hallazgos_contenido: Optional[Union[List[Dict], List[Hallazgo]]] = None,
+) -> List[Hallazgo]:
+    filas, _ = evaluar_ruta(ruta, datos, hallazgos_contenido=hallazgos_contenido)  # type: ignore[arg-type]
+    return [
+        Hallazgo(f["gravedad"], f["categoria"], f["regla"], ruta, lugar=lugar, commit=commit, detector="ruta")
+        for f in filas
+    ]
 
 
 _TAR = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
@@ -1803,18 +2142,20 @@ def _miembros(datos: bytes, zip_: bool, limite: int):
 def _inspeccionar_paquete(informe, datos, ruta, lugar, commit):
     resultado = []
     parcial = False
+    es_zip = ruta.lower().endswith(".zip") or (_es_paquete_zip(datos) and not ruta.lower().endswith(_TAR))
     try:
-        for nombre, contenido in _miembros(datos, ruta.lower().endswith(".zip"), informe._limite):
+        for nombre, contenido in _miembros(datos, es_zip, informe._limite):
             if nombre is None:
                 parcial = True
                 continue
             interior = ruta + "!/" + nombre
-            for h in _hallazgos_de_ruta(nombre, lugar, commit, contenido):
+            hallazgos_miembro = _hallazgos_de_contenido(informe, contenido, interior, lugar, commit, interior=True)
+            for h in _hallazgos_de_ruta(nombre, lugar, commit, contenido, hallazgos_contenido=hallazgos_miembro):
                 h.archivo = interior
                 resultado.append(h)
                 if h.categoria == "archive":
                     parcial = True
-            resultado.extend(_hallazgos_de_contenido(informe, contenido, interior, lugar, commit, interior=True))
+            resultado.extend(hallazgos_miembro)
     except (OSError, EOFError, ValueError, OverflowError, RuntimeError, NotImplementedError,
             struct.error, zipfile.BadZipFile, tarfile.TarError, zlib.error, lzma.LZMAError, RecursionError):
         parcial = True
@@ -1833,7 +2174,7 @@ def _hallazgos_de_contenido(
     if ruta in informe._fixtures and hashlib.sha256(datos).hexdigest() == informe._fixtures[ruta]:
         informe.suprimidos += 1
         return []
-    if not interior and ruta.lower().endswith((".zip",) + _TAR):
+    if not interior and (ruta.lower().endswith((".zip",) + _TAR) or _es_tar_por_firma(datos, ruta)):
         return _inspeccionar_paquete(informe, datos, ruta, lugar, commit)
     if lugar == "actual" and not interior:
         nombre = ruta.lower().split("/")[-1]
@@ -1933,8 +2274,9 @@ def auditar_carpeta(
         blobs_revisados.update(hashes_archivo)
         if hashes_por_ruta is not None:
             hashes_por_ruta[ruta] = hashes_archivo
-        informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "actual", datos=datos))
-        informe.hallazgos.extend(_hallazgos_de_contenido(informe, datos, ruta, "actual"))
+        hallazgos_cont = _hallazgos_de_contenido(informe, datos, ruta, "actual")
+        informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "actual", datos=datos, hallazgos_contenido=hallazgos_cont))
+        informe.hallazgos.extend(hallazgos_cont)
     return rutas_revisadas, blobs_revisados
 
 
@@ -1966,8 +2308,8 @@ def auditar_diferencias_head(
         if objeto_head in hashes:
             hallazgo.commit = "HEAD"
 
-    def revisar_ruta_head(ruta: str, datos: Optional[bytes]) -> None:
-        for h in _hallazgos_de_ruta(ruta, "actual", commit="HEAD", datos=datos):
+    def revisar_ruta_head(ruta: str, datos: Optional[bytes], hallazgos_cont: Optional[List[Hallazgo]] = None) -> None:
+        for h in _hallazgos_de_ruta(ruta, "actual", commit="HEAD", datos=datos, hallazgos_contenido=hallazgos_cont):
             en_disco = hallazgos_ruta_disco.get((ruta, h.regla))
             if en_disco:
                 en_disco.commit = "HEAD"
@@ -2017,10 +2359,11 @@ def auditar_diferencias_head(
     vistos_contenido = set(hallazgos_disco_por_clave)
     for objeto, datos in _leer_blobs(repo, list(a_leer)):
         for ruta in a_leer.get(objeto, []):
-            revisar_ruta_head(ruta, datos)
+            hallazgos_cont = _hallazgos_de_contenido(informe, datos, ruta, "actual", commit="HEAD")
+            revisar_ruta_head(ruta, datos, hallazgos_cont)
             if ruta in rutas_borradas_disco:
                 informe.archivos_revisados += 1
-            for hallazgo in _hallazgos_de_contenido(informe, datos, ruta, "actual", commit="HEAD"):
+            for hallazgo in hallazgos_cont:
                 clave = (hallazgo.archivo, hallazgo.categoria, hallazgo.huella)
                 if clave in hallazgos_disco_por_clave:
                     for existente in hallazgos_disco_por_clave[clave]:
@@ -2060,8 +2403,9 @@ def _auditar_objetos(repo: Path, informe: Informe, max_bytes: int, arbol: Dict[s
     for objeto, datos in _leer_blobs(repo, list(por_objeto)):
         for ruta in por_objeto[objeto]:
             informe.archivos_revisados += 1
-            informe.hallazgos.extend(_hallazgos_de_ruta(ruta, lugar, commit, datos))
-            informe.hallazgos.extend(_hallazgos_de_contenido(informe, datos, ruta, lugar, commit))
+            hallazgos_cont = _hallazgos_de_contenido(informe, datos, ruta, lugar, commit)
+            informe.hallazgos.extend(_hallazgos_de_ruta(ruta, lugar, commit, datos, hallazgos_contenido=hallazgos_cont))
+            informe.hallazgos.extend(hallazgos_cont)
 
 
 def _tamanos(repo: Path, objetos: List[str]) -> Dict[str, int]:
@@ -2107,10 +2451,12 @@ def auditar_historial(
     # Solo las rutas ya confirmadas en HEAD cubren la exposición de un nombre sensible.
     rutas_vistas = {h.archivo for h in informe.hallazgos if h.detector == "ruta" and h.commit == "HEAD"}
 
-    def revisar_ruta_historica(ruta: str, objeto: str, datos: Optional[bytes]) -> None:
+    def revisar_ruta_historica(
+        ruta: str, objeto: str, datos: Optional[bytes], hallazgos_cont: Optional[List[Hallazgo]] = None
+    ) -> None:
         if ruta in rutas_vistas or ruta not in indice.primer_commit_ruta:
             return
-        for h in _hallazgos_de_ruta(ruta, "historial", datos=datos):
+        for h in _hallazgos_de_ruta(ruta, "historial", datos=datos, hallazgos_contenido=hallazgos_cont):
             if ORDEN[h.gravedad] < orden_minimo:
                 continue
             origen = indice.primer_commit_ruta[ruta]
@@ -2154,8 +2500,9 @@ def auditar_historial(
         rutas_objeto = rutas_validas_por_blob[objeto]
         hallazgos_blob: List[Hallazgo] = []
         for ruta in rutas_objeto:
-            revisar_ruta_historica(ruta, objeto, datos)
-            for hallazgo in _hallazgos_de_contenido(informe, datos, ruta, "historial"):
+            hallazgos_ruta_actual = _hallazgos_de_contenido(informe, datos, ruta, "historial")
+            revisar_ruta_historica(ruta, objeto, datos, hallazgos_ruta_actual)
+            for hallazgo in hallazgos_ruta_actual:
                 if ORDEN[hallazgo.gravedad] < orden_minimo:
                     continue
                 clave = (hallazgo.archivo, hallazgo.categoria, hallazgo.huella)
