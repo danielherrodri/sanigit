@@ -3184,7 +3184,20 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _configurar_consola_utf8() -> None:
+    """Garantiza salida UTF-8 en Windows/PowerShell y tuberías sin depender de -X utf8."""
+    for flujo in (sys.stdout, sys.stderr):
+        reconfigurar = getattr(flujo, "reconfigure", None)
+        codificacion = (getattr(flujo, "encoding", None) or "").lower().replace("_", "-")
+        if callable(reconfigurar) and codificacion not in ("utf-8", "utf8"):
+            try:
+                reconfigurar(encoding="utf-8", errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    _configurar_consola_utf8()
     try:
         args = _parser().parse_args(argv)
     except SystemExit as salida:
