@@ -200,14 +200,21 @@ class Archivos(unittest.TestCase):
 
     def test_fixture(self):
         ruta = "tests/fixtures/saas_security_synthetic/app.js"
+        ruta_zip = "tests/fixtures/security_synthetic/lote.zip"
         fixture = self.repo / ruta
+        fixture_zip = self.repo / ruta_zip
         fixture.parent.mkdir(parents=True)
+        fixture_zip.parent.mkdir(parents=True)
         fixture.write_bytes(REF)
+        with zipfile.ZipFile(fixture_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("interior.js", REF)
         manifest = self.base / "fixtures.json"
         digest = hashlib.sha256(REF).hexdigest()
-        manifest.write_text(json.dumps({ruta: digest}))
+        digest_zip = hashlib.sha256(fixture_zip.read_bytes()).hexdigest()
+        manifest.write_text(json.dumps({ruta: digest, ruta_zip: digest_zip}))
         fixtures = sg._manifiesto_fixtures(manifest)
-        self.assertEqual(self.audit(fixtures=fixtures).suprimidos, 1)
+        auditado = self.audit(fixtures=fixtures)
+        self.assertEqual((auditado.hallazgos, auditado.suprimidos, auditado.fixtures_verificados), ([], 2, 2))
         fixture.write_bytes(REF + b"\n")
         self.assertTrue(self.audit(fixtures=fixtures).hallazgos)
         manifest.write_text(json.dumps({"app.js": digest}))
