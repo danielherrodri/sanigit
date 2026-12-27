@@ -11,6 +11,20 @@
 
 ---
 
+## Versión 1.1.0 en preparación
+
+Los ejemplos de descarga siguen fijados a 1.0.4. Para probar esta rama usa `python sanigit.py` desde una copia de confianza. El módulo sigue siendo un archivo MIT independiente con Python 3.8+ y Git.
+
+El análisis distingue referencias públicas del frontend, literales sensibles de administración, IA o BaaS, roles declarados en JWT de Supabase y políticas SQL permisivas. Las variables de Vite, Next, React, Expo, Nuxt y otros entornos públicos se revisan sin ejecutar la aplicación. El rol del JWT se lee sin validar su firma. Las políticas se evalúan como indicios estáticos. Un aviso de falta de cobertura requiere revisar las migraciones o el panel. También se reconocen credenciales de agentes y MCP, webhooks de Stripe y Mercado Pago de producción o prueba.
+
+Se revisan mapas de fuentes y salidas locales aunque Git las ignore en `dist`, `build`, `out`, `.astro`, `.next`, `.output`, `public`, `www`, `wwwroot` y `src-tauri/target/release`. El modo `--staged` sigue limitado al índice. La revisión de las reglas de exclusión de agentes es orientativa.
+
+La inspección en memoria de ZIP (sin compresión o DEFLATE) y TAR (simple, gzip, bzip2 o xz) registra los miembros como `archivo.zip!/ruta`. Límites por contenedor de 256 entradas y 20 MiB descomprimidos, además de `--max-mb` por archivo. No extrae a disco, sigue enlaces ni abre contenedores anidados. Si la inspección queda incompleta, añade un aviso y devuelve 1 aun con umbral alto. Los archivos 7z se indican solo por nombre.
+
+Para los dos perfiles de Lacre, `--fixtures-verificados archivo.json` acepta un objeto con rutas exactas bajo `tests/fixtures/security_synthetic/` o `tests/fixtures/saas_security_synthetic/` y su SHA-256 hexadecimal. Usa un manifiesto de confianza fuera del objetivo. Una coincidencia omite únicamente el contenido y aumenta el contador de supresiones. Los nombres sensibles se siguen comunicando.
+
+La auditoría sigue siendo de lectura. La instalación opcional se pide por separado, por ejemplo con `python sanigit.py /ruta/al/repo --instalar-hooks ambos`. También acepta `pre-commit` o `pre-push`. Usa rutas absolutas al intérprete y a este archivo, que deben permanecer disponibles. Conserva los hooks existentes y rechaza rutas personalizadas. El primer hook comprueba el índice, el segundo revisa disco, HEAD e historial y solo permite publicar la revisión HEAD o borrar referencias. Para desinstalar, retira únicamente los scripts instalados en `.git/hooks/` tras comprobar su contenido.
+
 ## Demo en 10 segundos
 
 ```console
