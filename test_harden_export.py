@@ -37,8 +37,12 @@ class HardenExport(unittest.TestCase):
                                        capture_output=True, encoding="utf-8", env=env, check=False)
             proc_csv = subprocess.run([sys.executable, str(script), str(root), "--csv", "-", "--sin-huella"],
                                       capture_output=True, encoding="utf-8", env=env, check=False)
+            proc_humano = subprocess.run([sys.executable, str(script), str(root), "--sin-huella"],
+                                         capture_output=True, encoding="cp1252", env=env, check=False)
         self.assertEqual(proc_json.returncode, 1)
         self.assertEqual(json.loads(proc_json.stdout)["hallazgos"][0]["regla"], "env-file")
         self.assertIn("auditoría", proc_json.stderr)
         self.assertEqual(proc_csv.returncode, 1)
         self.assertTrue(proc_csv.stdout.startswith("gravedad,"))
+        self.assertEqual(proc_humano.returncode, 1)
+        self.assertIn("CRÍTICA", proc_humano.stdout)
