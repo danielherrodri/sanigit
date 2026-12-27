@@ -3185,7 +3185,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _configurar_consola_utf8() -> None:
-    """Garantiza salida UTF-8 en Windows/PowerShell y tuberías sin depender de -X utf8."""
+    """Garantiza salida UTF-8 en tuberías estructuradas (--json - / --csv -) en Windows sin -X utf8."""
     for flujo in (sys.stdout, sys.stderr):
         reconfigurar = getattr(flujo, "reconfigure", None)
         codificacion = (getattr(flujo, "encoding", None) or "").lower().replace("_", "-")
@@ -3197,7 +3197,6 @@ def _configurar_consola_utf8() -> None:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    _configurar_consola_utf8()
     try:
         args = _parser().parse_args(argv)
     except SystemExit as salida:
@@ -3264,6 +3263,8 @@ def ejecutar_auditoria(args: argparse.Namespace) -> int:
     salida_a_stdout = (args.json is not None and str(args.json) == "-") or (
         args.csv is not None and str(args.csv) == "-"
     )
+    if salida_a_stdout:
+        _configurar_consola_utf8()
     destino_humano = sys.stderr if salida_a_stdout else sys.stdout
     imprimir(informe, args.umbral, archivo=destino_humano)
     if informe.suprimidos:
