@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""Sanigit 1.0.4 · auditoría de un repositorio desde la consola.
+r"""Sanigit 1.1.0 · auditoría de un repositorio desde la consola.
 
 Revisa un repositorio de git (una carpeta local o una URL) y busca:
 
@@ -23,14 +23,22 @@ Ejemplos:
     python sanigit.py . --excluir "tests/*" --excluir "*/fixtures/*"
     python sanigit.py . --escribir-baseline sanigit-baseline.json
     python sanigit.py . --baseline sanigit-baseline.json
+    python sanigit.py . --instalar-hooks ambos
 
-Códigos de salida: 0 sin hallazgos desde el umbral, 1 con hallazgos (o archivos sin revisar por --max-mb),
+Códigos de salida: 0 sin hallazgos desde el umbral, 1 con hallazgos, omisiones por tamaño o inspección incompleta de ZIP/TAR,
 2 error de uso, 3 falla de git o de sistema.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import bz2
+import lzma
+import shlex
+import tarfile
+import zipfile
+import zlib
 import csv
 import hashlib
 import hmac
@@ -41,17 +49,18 @@ import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import BinaryIO, Dict, Iterator, List, Optional, Set, TextIO, Tuple, Union
 
-VERSION = "1.0.4"
+VERSION = "1.1.0"
 __version__ = VERSION
 SALIDA_LIMPIA, SALIDA_HALLAZGOS, SALIDA_USO, SALIDA_FALLA = 0, 1, 2, 3
 GRAVEDADES = ("low", "medium", "high", "critical")
@@ -104,7 +113,7 @@ FRONT_SUFIJOS_PUBLICOS = (
     rb"(?:MODEL|URI|ENDPOINT|HOST|REGION|VERSION|ENABLED|DISABLED|FLAG|TIMEOUT|TTL|LENGTH|HEADER|PATH|MODE)"
 )
 FRONT_SECRETA = (
-    rb"(?:VITE|NEXT_PUBLIC|EXPO_PUBLIC|NUXT_PUBLIC|PUBLIC)_"
+    rb"(?:VITE|NEXT_PUBLIC|REACT_APP|EXPO_PUBLIC|NUXT_PUBLIC|PUBLIC)_"
     rb"(?![A-Z0-9_]*" + FRONT_PUBLICAS + rb")"
     rb"(?![A-Z0-9_]*_" + FRONT_SUFIJOS_PUBLICOS + rb"(?![A-Za-z0-9_]))"
     rb"(?![A-Z0-9_]*(?<!DATABASE)_URL(?![A-Za-z0-9_]))"
@@ -170,7 +179,143 @@ class ReglaContenido:
     solo_config: bool = False  # Solo en archivos de configuración.
 
 
+# Reglas que necesitan conocer el archivo. Solo indicios estáticos.
+_SALIDAS_WEB = {"dist", "build", "out", ".astro", ".next", ".output", "public", "www", "wwwroot"}
+_CODIGO_WEB = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
+               ".vue", ".svelte", ".astro", ".html", ".htm")
+_SERVIDOR = {"api", "functions", "workers", "server", "backend", "scripts", "edge-functions"}
+_AGENTES = {".mcp.json", "mcp.json", "opencode.json", "opencode.jsonc", ".claude.json",
+            "claude_desktop_config.json", ".aider.conf.yml", "settings.local.json", "auth.json"}
+_PRIVADOS_AGENTE = (".claude/settings.local.json", ".aider.conf.yml", "claude_desktop_config.json")
+_MP = rb"-[0-9]{10,20}-[0-9]{6}-[a-f0-9]{32}-[0-9]{6,12}(?![\w-])"
+_PUBLICA_WEB = rb"\b(?:import\.meta\.env|process\.env)\.(?:VITE|NEXT_PUBLIC|REACT_APP|EXPO_PUBLIC|NUXT_PUBLIC|PUBLIC)_"
+_EN_NAVEGADOR = (
+    ReglaContenido("browser-admin-ref", "admin_password_browser", "high",
+                   re.compile(_PUBLICA_WEB + rb"\w*ADMIN\w*(?:PASS|PWD|PIN|SECRET|KEY)\w*")),
+    ReglaContenido("browser-admin-literal", "admin_password_browser", "high",
+                   re.compile(rb"""(?i)\b(?:let|var|const)\s+\w*admin\w*(?:pass|pwd|pin|clave)\w*\s*(?::\s*string\s*)?=\s*(["'\x60])(?P<value>[^"'\x60\r\n]{4,})\1"""), entropia=0),
+    ReglaContenido("browser-ai", "ai_key_browser", "high",
+                   re.compile(rb"\bdangerouslyAllowBrowser\s*:\s*true\b|" + _PUBLICA_WEB +
+                              rb"\w*(?:GEMINI|ANTHROPIC|OPENAI|GROQ|MISTRAL|DEEPSEEK|CLAUDE|COHERE|PERPLEXITY|XAI|OPENROUTER|GENAI|GOOGLE_AI)\w*(?:TOKEN|KEY)\w*")),
+    ReglaContenido("browser-baas", "baas_privileged", "critical",
+                   re.compile(rb"""(?i)\b(?:supabase_service_role(?:_key)?|firebase_private_key|serviceRoleKey|stripe_secret_key|database_url|private_key)["']?\s*[:=]\s*["'](?P<value>[^"'\r\n]{8,})["']"""), entropia=0),
+)
+_IA_LITERAL = ReglaContenido(
+    "browser-ai-literal", "ai_key_browser", "critical",
+    re.compile(rb"(?<![\w-])(?:AIza[\w-]{35}|sk-(?:ant-|proj-)?[\w-]{20,}|gsk_[A-Za-z0-9]{20,})"),
+)
+_CONFIG_IA = ReglaContenido(
+    "agent-literal", "agent_credential", "high",
+    re.compile(rb"""(?i)(?<![\w.-])["']?[\w.-]{0,128}(?:token|password|passwd|secret|api[_-]?key|authorization|credential|bearer|access[_-]?key)["']?\s*[:=]\s*["'](?:Bearer\s+)?(?P<value>[^"'\s]{6,})["']"""),
+    entropia=0,
+)
+_POLITICA = re.compile(
+    rb'(?i)\bcreate\s+policy\s+("[^"]*"|[\w$]+)\s+on\s+((?:"[^"]+"|[\w$]+)(?:\s*\.\s*(?:"[^"]+"|[\w$]+))?)([^;]*)')
+_TABLA_CRITICA = re.compile(rb"token|payment|pago|secret|password|contrase|credent|verific|otp|codes?$|codigos?$|session|sesion|invoice|factura|pedido|orden|order|billing|card|tarjeta|wallet|cobro|api_?key")
+_TABLA_PERSONAL = re.compile(rb"user|usuario|profile|perfil|cliente?|customer|code|codigo|key|transac|cuenta|account|subscription|suscrip|message|mensaje|address|direcci|phone|telefono|contact|lead|patient|paciente|medical|admin|employee|empleado")
+
+
+def _sql_sin_comentarios(datos: bytes) -> bytes:
+    # Conservar los offsets para línea, baseline e ignore. Una consulta no prueba el estado del servidor.
+    return re.sub(rb"(?s)/\*.*?\*/|--[^\r\n]*|'(?:''|[^'])*'", lambda m: b" " * len(m[0]), datos)
+
+
+def _politicas(datos: bytes):
+    for m in _POLITICA.finditer(_sql_sin_comentarios(datos)):
+        nombre, tabla, cuerpo = (grupo.lower() for grupo in m.groups())
+        if not re.search(rb"\b(?:using|with\s+check)\s*\(\s*\(?\s*true\s*\)?\s*\)", cuerpo):
+            continue
+        roles = re.search(rb'\bto\s+([\w"$]+(?:\s*,\s*[\w"$]+)*)', cuerpo)
+        if roles and not re.search(rb"\b(?:public|anon)\b", roles[1]):
+            continue
+        modo = re.search(rb"\bfor\s+(\w+)", cuerpo)
+        verbo = modo[1] if modo else b"all"
+        tabla = tabla.split(b".")[-1].strip(b' "')
+        critica = _TABLA_CRITICA.search(tabla)
+        sensible = critica or _TABLA_PERSONAL.search(tabla)
+        if not roles and re.search(rb"service|servicio|server|backend|system|sistema|intern", nombre):
+            categoria, nivel = "rls_service_policy_open", "critical"
+        elif verbo in (b"select", b"insert") and not sensible:
+            continue
+        elif verbo == b"select":
+            categoria, nivel = "rls_public_read", "critical" if critica else "high"
+        else:
+            categoria = "rls_public_write"
+            nivel = "medium" if verbo == b"insert" else ("critical" if sensible else "high")
+        regla = ReglaContenido(categoria.replace("_", "-"), categoria, nivel, _POLITICA)
+        yield regla, m.start(), m.start(), m.end()
+
+
+def _rol_jwt(valor: bytes):
+    # Solo clasificación local de datos no confiables. No autentica ni valida firmas.
+    try:
+        parte = valor.split(b".")[1]
+        if len(parte) <= 16384:
+            objeto = json.loads(base64.urlsafe_b64decode(parte + b"=" * (-len(parte) % 4)))
+            if isinstance(objeto, dict):
+                return objeto.get("role")
+    except (ValueError, RecursionError, UnicodeError):
+        pass
+    return None
+
+
+def _coincidencias(datos: bytes, ruta: str) -> Iterator[Tuple[ReglaContenido, int, int, int]]:
+    """Posiciones sobre el contenido normalizado, antes de agrupar por línea."""
+    binario, config = es_binario(datos), es_config(ruta)
+    partes = ruta.replace("\\", "/").casefold().split("/")
+    nombre = partes[-1]
+    web = (not binario and nombre.endswith(_CODIGO_WEB) and not _SERVIDOR.intersection(partes[:-1])
+           and ".server." not in nombre and not datos.lstrip().startswith((b'"use server"', b"'use server'")))
+    reglas = REGLAS_CONTENIDO
+    if web:
+        reglas += _EN_NAVEGADOR
+    if nombre in _AGENTES:
+        reglas += (_CONFIG_IA,)
+    if nombre.endswith(".sql") and not binario:
+        yield from _politicas(datos)
+    if web and re.search(rb"(?i)gemini|openai|anthropic|groq|google/genai|google/generative-ai|chat/completions|generativelanguage", datos):
+        reglas += (_IA_LITERAL,)
+    for regla in reglas:
+        if (binario and not regla.binario) or (regla.solo_config and not config):
+            continue
+        for m in regla.patron.finditer(datos):
+            if regla.id == "assignment-quoted" and _clave_con_sufijo_no_secreto(m):
+                continue
+            grupo = _grupo_valor(m)
+            valor = m[grupo]
+            if regla.entropia is not None and (not grupo or not parece_aleatorio(valor, regla.entropia)):
+                continue
+            if regla.id in ("agent-literal", "assignment-config", "assignment-quoted") and nombre in _AGENTES:
+                if valor.startswith((b"env:", b"file:", b"Bearer $", b"Bearer {")):
+                    continue
+            if regla.id == "frontend-bundle-secret" and valor in (b"string", b"boolean", b"number", b"unknown"):
+                continue
+            actual = regla
+            if regla.id == "stripe-webhook" and valor == b"whsec_" + b"synthetic_test_only_0000":
+                continue  # Único literal público de los ejemplos de Lacre v0.2.
+            if regla.id == "jwt":
+                rol = _rol_jwt(valor)
+                if rol == "anon":
+                    actual = replace(regla, id="supabase-anon", categoria="supabase_anon_key", gravedad="low")
+                elif rol == "service_role":
+                    actual = replace(regla, id="supabase-service", categoria="supabase_service_role", gravedad="critical")
+            if web and (regla.categoria == "google_api_key" or (
+                    regla.id == "browser-ai-literal" and valor.startswith(b"AIza"))) and re.search(
+                    rb"authDomain|messagingSenderId|firebaseapp\.com|firebasestorage\.app",
+                    datos[max(0, m.start()-400):m.end()+400]):
+                continue
+            yield actual, m.start(), *m.span(grupo)
+
+
 REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
+    ReglaContenido("stripe-webhook", "stripe_webhook", "critical",
+                   re.compile(rb"(?<![\w-])whsec_[A-Za-z0-9_]{16,}"), binario=True),
+    ReglaContenido("mercadopago-access-token", "mercadopago_access_token", "critical",
+                   re.compile(rb"(?<![\w-])APP_USR" + _MP), binario=True),
+    ReglaContenido("mercadopago-test-token", "mercadopago_access_token", "low",
+                   re.compile(rb"(?<![\w-])TEST" + _MP), binario=True),
+    ReglaContenido("supabase-secret", "supabase_service_role", "critical",
+                   re.compile(rb"(?<![\w-])sb_secret_[\w-]{20,}"), binario=True),
     ReglaContenido(
         "private-key-header",
         "private_key",
@@ -448,6 +593,18 @@ REGLAS_CONTENIDO: Tuple[ReglaContenido, ...] = (
 )
 
 DESCRIPCION_CATEGORIA = {
+    "mercadopago_access_token": "Token de Mercado Pago (producción o pruebas)",
+    "supabase_service_role": "Credencial privilegiada de Supabase",
+    "supabase_anon_key": "Clave anónima de Supabase. Revisar las políticas RLS",
+    "admin_password_browser": "Acceso administrativo en el navegador",
+    "ai_key_browser": "Acceso a servicios de IA desde el navegador",
+    "baas_privileged": "Configuración privada en el cliente",
+    "stripe_webhook": "Secreto de firma de webhook de Stripe",
+    "public_sourcemap": "Mapa de fuentes en artefactos web",
+    "agent_credential": "Credencial literal en configuración de agente",
+    "rls_service_policy_open": "Política de servicio sin restricción de rol",
+    "rls_public_read": "Lectura pública en una tabla sensible",
+    "rls_public_write": "Escritura pública en una tabla",
     "private_key": "Llave privada",
     "service_account_key": "Llave de cuenta de servicio (Google Cloud)",
     "aws_access_key": "ID de llave de acceso de AWS",
@@ -497,13 +654,11 @@ def entropia(valor: bytes) -> float:
     return -sum(n / total * math.log2(n / total) for n in (valor.count(b) for b in set(valor)))
 
 
-def _extraer_valor(coincidencia: re.Match[bytes]) -> Optional[bytes]:
-    grupos = coincidencia.groupdict()
+def _grupo_valor(coincidencia: re.Match[bytes]) -> Union[str, int]:
     for nombre in ("value", "dq", "sq", "uq"):
-        valor = grupos.get(nombre)
-        if valor is not None:
-            return valor
-    return None
+        if nombre in coincidencia.re.groupindex and coincidencia.start(nombre) >= 0:
+            return nombre
+    return 0
 
 
 def parece_aleatorio(valor: bytes, minimo: float) -> bool:
@@ -613,29 +768,17 @@ def _escanear(datos: bytes, ruta: str, sal: Optional[str]) -> Tuple[List[Dict], 
     """Como escanear_contenido, pero devuelve también cuántos hallazgos suprimió «sanigit:ignore»."""
     datos = _normalizar_unicode(datos)
     binario = es_binario(datos)
-    config = es_config(ruta)
     encontrados: Dict[Tuple[int, str, str], Dict] = {}
-    for regla in REGLAS_CONTENIDO:
-        if (binario and not regla.binario) or (regla.solo_config and not config):
-            continue
-        for coincidencia in regla.patron.finditer(datos):
-            if regla.id == "assignment-quoted" and _clave_con_sufijo_no_secreto(coincidencia):
-                continue
-            captura = _extraer_valor(coincidencia)
-            if regla.entropia is not None:
-                if captura is None or not parece_aleatorio(captura, regla.entropia):
-                    continue
-                secreto = captura
-            else:
-                secreto = captura if captura is not None else coincidencia.group()
-            huella_secreto = huella(secreto)
-            clave = (coincidencia.start(), regla.categoria, huella_secreto)
-            previo = encontrados.get(clave)
-            if previo is None or ORDEN[regla.gravedad] > ORDEN[previo["gravedad"]]:
-                nuevo: Dict = {"regla": regla.id, "gravedad": regla.gravedad, "huella": huella_secreto}
-                if sal is not None:
-                    nuevo["id"] = _id_base(sal, secreto, ruta, regla.id)
-                encontrados[clave] = nuevo
+    for regla, inicio, desde, hasta in _coincidencias(datos, ruta):
+        secreto = datos[desde:hasta]
+        huella_secreto = huella(secreto)
+        clave = (inicio, regla.categoria, huella_secreto)
+        previo = encontrados.get(clave)
+        if previo is None or ORDEN[regla.gravedad] > ORDEN[previo["gravedad"]]:
+            nuevo: Dict = {"regla": regla.id, "gravedad": regla.gravedad, "huella": huella_secreto}
+            if sal is not None:
+                nuevo["id"] = _id_base(sal, secreto, ruta, regla.id)
+            encontrados[clave] = nuevo
     filas: Dict[Tuple[Optional[int], str, str], Dict] = {}
     linea, posicion = 1, 0
     for (inicio, categoria, huella_secreto), datos_regla in sorted(encontrados.items()):
@@ -820,6 +963,7 @@ REGLAS_RUTA: Tuple[ReglaRuta, ...] = (
         ("mcp.json", "auth.json", ".credentials.json"),
         dentro_de=(".cursor", ".claude", ".opencode", ".hermes", ".codex", ".continue"),
     ),
+    ReglaRuta("agent-local", "ai_agent_config", "high", "name", (".aider.conf.yml", ".aider.chat.history.md")),
     ReglaRuta("env-file", "env_file", "critical", "name", (".env",)),
     ReglaRuta(
         "env-variant",
@@ -888,6 +1032,11 @@ def clasificar_ruta(ruta: str) -> List[Dict]:
     if not partes:
         return []
     nombre, carpetas = partes[-1], partes[:-1]
+    if nombre.casefold().endswith(".map") and (
+        _SALIDAS_WEB.intersection(p.casefold() for p in carpetas)
+        or "/src-tauri/target/release/" in "/" + "/".join(carpetas).casefold() + "/"
+    ):
+        return [{"regla": "public-sourcemap", "categoria": "public_sourcemap", "gravedad": "medium"}]
     mejor: Dict[str, ReglaRuta] = {}
     for regla in REGLAS_RUTA:
         if _aplica(regla, nombre, carpetas):
@@ -995,10 +1144,16 @@ class Informe:
     versiones_historial: int = 0
     omitidos_grandes: List[str] = field(default_factory=list)
     avisos: List[str] = field(default_factory=list)
-    suprimidos: int = 0  # ocurrencias descartadas por «sanigit:ignore» (antes de filtrar por umbral/excluir)
+    suprimidos: int = 0  # Ocurrencias con marca y contenidos de fixtures verificados.
     ignorados_baseline: int = 0  # hallazgos omitidos porque su id figura en el baseline
     entradas_baseline: List[Dict] = field(default_factory=list, repr=False, compare=False)
     _sal: Optional[str] = field(default=None, repr=False, compare=False)
+    _limite: int = MAX_MB_POR_DEFECTO * 1024 * 1024
+    _paquete_incompleto: bool = False
+    _usa_supabase: bool = False
+    _hay_rls: bool = False
+    _agentes: bool = False
+    _fixtures: Dict[str, str] = field(default_factory=dict, repr=False)
 
     def conteo(self) -> Dict[str, int]:
         cuenta = {g: 0 for g in reversed(GRAVEDADES)}
@@ -1062,6 +1217,7 @@ _GIT_ENV_PELIGROSAS = (
     "GIT_EXTERNAL_DIFF",
     "GIT_PAGER",
     "GIT_SSH_COMMAND",
+    "SANIGIT_FRASE",
     "GIT_SSH",
     "GIT_PROXY_COMMAND",
     "GIT_CONFIG_PARAMETERS",
@@ -1580,9 +1736,115 @@ def _hallazgos_de_ruta(
     return hallazgos
 
 
+_TAR = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
+_MAX_MIEMBROS = 256
+_MAX_DESCOMPRIMIDO = 20 * 1024 * 1024
+
+
+def _tar_acotado(datos: bytes) -> bytes:
+    # Acotar también los encabezados extendidos antes de permitir que tarfile los interprete.
+    if datos.startswith(b"\x1f\x8b"):
+        lector = zlib.decompressobj(31)
+        plano = lector.decompress(datos, _MAX_DESCOMPRIMIDO + 1)
+    elif datos.startswith((b"BZh", b"\xfd7zXZ\x00")):
+        lector = (bz2.BZ2Decompressor() if datos.startswith(b"BZh")
+                  else lzma.LZMADecompressor(memlimit=64 * 1024 * 1024))
+        plano = lector.decompress(datos, max_length=_MAX_DESCOMPRIMIDO + 1)
+    else:
+        plano, lector = datos, None
+    if lector and (not lector.eof or lector.unused_data.strip(b"\0")):
+        raise ValueError
+    if len(plano) > _MAX_DESCOMPRIMIDO or not plano.endswith(b"\0" * 1024):
+        raise ValueError
+    return plano
+
+
+def _miembros(datos: bytes, zip_: bool, limite: int):
+    total = 0
+    if zip_:
+        # zipfile materializa el directorio central al abrir.
+        if datos.count(b"PK\x01\x02") > _MAX_MIEMBROS:
+            raise ValueError
+        paquete = zipfile.ZipFile(io.BytesIO(datos))
+    else:
+        paquete = tarfile.open(fileobj=io.BytesIO(_tar_acotado(datos)), mode="r:", errorlevel=2)
+    with paquete:
+        entradas = paquete.infolist() if zip_ else paquete
+        for indice, info in enumerate(entradas):
+            if indice >= _MAX_MIEMBROS:
+                raise ValueError
+            if zip_:
+                nombre, tam = info.orig_filename, info.file_size
+                tipo = stat.S_IFMT(info.external_attr >> 16)
+                if info.is_dir() and not tam and tipo in (0, stat.S_IFDIR):
+                    continue
+                valido = (tipo in (0, stat.S_IFREG) and not info.flag_bits & 1
+                          and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED))
+            else:
+                nombre, tam = info.name, info.size
+                if info.isdir() and not tam:
+                    continue
+                valido = info.isreg() and not info.issparse()
+            partes = nombre.replace("\\", "/").split("/")
+            if (not valido or not 0 <= tam <= limite or not partes[0] or ".." in partes
+                    or ":" in partes[0] or "\0" in nombre or len(nombre) > 1024):
+                yield None, None
+                continue
+            total += tam
+            if total > _MAX_DESCOMPRIMIDO:
+                raise ValueError
+            with (paquete.open(info) if zip_ else paquete.extractfile(info)) as archivo:
+                contenido = archivo.read(tam + 1)
+            if len(contenido) != tam:
+                raise ValueError
+            yield "/".join(partes), contenido
+
+
+def _inspeccionar_paquete(informe, datos, ruta, lugar, commit):
+    resultado = []
+    parcial = False
+    try:
+        for nombre, contenido in _miembros(datos, ruta.lower().endswith(".zip"), informe._limite):
+            if nombre is None:
+                parcial = True
+                continue
+            interior = ruta + "!/" + nombre
+            for h in _hallazgos_de_ruta(nombre, lugar, commit, contenido):
+                h.archivo = interior
+                resultado.append(h)
+                if h.categoria == "archive":
+                    parcial = True
+            resultado.extend(_hallazgos_de_contenido(informe, contenido, interior, lugar, commit, interior=True))
+    except (OSError, EOFError, ValueError, OverflowError, RuntimeError, NotImplementedError,
+            struct.error, zipfile.BadZipFile, tarfile.TarError, zlib.error, lzma.LZMAError, RecursionError):
+        parcial = True
+        # Un archivo dañado o con extensión incorrecta aún puede contener texto sensible.
+        resultado.extend(_hallazgos_de_contenido(informe, datos, ruta, lugar, commit, interior=True))
+    if parcial:
+        informe.avisos.append("Inspección de comprimido incompleta: " + ruta)
+        informe._paquete_incompleto = True
+    return resultado
+
+
+
 def _hallazgos_de_contenido(
-    informe: Informe, datos: bytes, ruta: str, lugar: str, commit: Optional[str] = None
+    informe: Informe, datos: bytes, ruta: str, lugar: str, commit: Optional[str] = None, *, interior=False
 ) -> List[Hallazgo]:
+    if ruta in informe._fixtures and hashlib.sha256(datos).hexdigest() == informe._fixtures[ruta]:
+        informe.suprimidos += 1
+        return []
+    if not interior and ruta.lower().endswith((".zip",) + _TAR):
+        return _inspeccionar_paquete(informe, datos, ruta, lugar, commit)
+    if lugar == "actual" and not interior:
+        nombre = ruta.lower().split("/")[-1]
+        informe._agentes |= nombre in _AGENTES
+        informe._usa_supabase |= "supabase" in ruta.lower().split("/")[:-1]
+        if nombre in ("package.json", "pyproject.toml", "deno.json", "deno.jsonc", "import_map.json", "pipfile",
+                      "pubspec.yaml", "go.mod", "cargo.toml", "gemfile", "composer.json") or fnmatchcase(nombre, "requirements*.txt"):
+            informe._usa_supabase |= bool(re.search(rb"(?i)(?:@supabase/|\bsupabase\b|supabase_flutter)", datos))
+        if nombre.endswith(".sql"):
+            sql = _sql_sin_comentarios(_normalizar_unicode(datos))
+            informe._hay_rls |= bool(_POLITICA.search(sql) or re.search(rb"(?i)\benable\s+row\s+level\s+security\b", sql))
     filas, suprimidos = _escanear(datos, ruta, informe._sal)
     informe.suprimidos += suprimidos
     return [
@@ -1627,7 +1889,16 @@ def auditar_carpeta(
     """Revisa los archivos de hoy en disco y devuelve (rutas_revisadas, hashes_blobs_revisados)."""
     if usar_git:
         salida = _git(carpeta, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-        rutas_fs = sorted({_ruta_bytes_a_texto(r) for r in salida.split(b"\0") if r})
+        # Los artefactos de publicación suelen estar ignorados por Git.
+        ignorados = _git(carpeta, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
+                         "--", ":(glob)**/src-tauri/target/release/**", *[":(glob)**/" + d + "/**" for d in sorted(_SALIDAS_WEB)])
+        rutas = {_ruta_bytes_a_texto(r) for r in salida.split(b"\0") if r}
+        for raw in ignorados.split(b"\0"):
+            if raw:
+                nombre = _ruta_bytes_a_texto(raw)
+                if not CARPETAS_OMITIDAS.intersection(nombre.split("/")[:-1]):
+                    rutas.add(nombre)
+        rutas_fs = sorted(rutas)
     else:
         rutas_fs = sorted(_archivos_de_carpeta(carpeta))
     rutas_revisadas: Set[str] = set()
@@ -1640,6 +1911,8 @@ def auditar_carpeta(
         if _ruta_excluida(ruta, patrones_excluir):
             continue
         archivo = carpeta / ruta_fs
+        if any(p.is_symlink() for p in archivo.parents if p != carpeta and carpeta in p.parents):
+            raise FallaGit("La ruta atraviesa un enlace simbólico.")
         try:
             estado = archivo.lstat()
         except (FileNotFoundError, NotADirectoryError):
@@ -1894,7 +2167,7 @@ def auditar_historial(
             continue
         respaldo_blob: Optional[Tuple[Optional[str], Optional[str], Optional[str]]] = None
         for hallazgo in hallazgos_blob:
-            commit_info = indice.primer_commit_blob_ruta.get((objeto, hallazgo.archivo))
+            commit_info = indice.primer_commit_blob_ruta.get((objeto, hallazgo.archivo.split("!/", 1)[0]))
             if commit_info is None:
                 commit_info = indice.primer_commit_blob.get(objeto)
             if commit_info is None:
@@ -1939,6 +2212,19 @@ def _gitignore_cubre_env(contenido: str) -> bool:
 
 
 def _avisar_gitignore(contenido: Optional[str], informe: Informe) -> None:
+    if informe._agentes:
+        for ruta in _PRIVADOS_AGENTE:
+            cubierta = False
+            for linea in (contenido or "").splitlines():
+                patron = linea.strip().lstrip("!").lstrip("/")
+                if not patron or patron.startswith("#"):
+                    continue
+                objetivo = ruta if "/" in patron else ruta.split("/")[-1]
+                if fnmatchcase(objetivo, patron) or ruta.startswith(patron.rstrip("/") + "/"):
+                    cubierta = not linea.strip().startswith("!")
+            if not cubierta:
+                informe.avisos.append("Revisar .gitignore para configuraciones de agentes IA.")
+                break
     if contenido is None:
         informe.avisos.append("No hay .gitignore en la raíz: nada impide versionar .env o llaves por error.")
     elif not _gitignore_cubre_env(contenido):
@@ -2028,6 +2314,7 @@ def auditar(
     umbral: str = "low",
     staged: bool = False,
     sin_huella: bool = False,
+    fixtures: Optional[Dict[str, str]] = None,
     ids_baseline: Optional[Set[str]] = None,
     sal: Optional[str] = None,
 ) -> Informe:
@@ -2047,6 +2334,8 @@ def auditar(
         objetivo=ocultar_credenciales_url(objetivo),
         generado=datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
         _sal=sal,
+        _limite=int(max_mb * 1024 * 1024),
+        _fixtures=fixtures or {},
     )
     max_bytes = int(max_mb * 1024 * 1024)
     patrones_excluir = _normalizar_exclusiones(excluir)
@@ -2124,6 +2413,8 @@ def auditar(
             auditar_carpeta(carpeta, informe, max_bytes, patrones_excluir, usar_git=False)
             informe.avisos.append("La carpeta no es un repositorio de git: solo revisé los archivos actuales.")
 
+    if informe._usa_supabase and not informe._hay_rls:
+        informe.avisos.append("RLS sin cobertura: se detectó Supabase sin políticas SQL verificables.")
     orden_minimo = ORDEN[umbral]
     informe.hallazgos = [
         h
@@ -2398,12 +2689,70 @@ def escribir_csv(informe: Informe, ruta: Union[Path, str], umbral: str = "low") 
             volcar(archivo)
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def _manifiesto_fixtures(archivo: Path) -> Dict[str, str]:
+    """Solo datos sintéticos de los dos perfiles. La lista de confianza la aporta el operador."""
+    with archivo.open("rb") as flujo:
+        raw = flujo.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("Manifiesto de fixtures demasiado grande.")
+    mapa = json.loads(raw.decode("utf-8"))
+    if not isinstance(mapa, dict) or not mapa:
+        raise ValueError("Manifiesto de fixtures inválido.")
+    for ruta, digest in mapa.items():
+        if (not re.fullmatch(r"tests/fixtures/(?:saas_)?security_synthetic/[\w.-]+", ruta)
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise ValueError("Se requiere una ruta de fixture sintético y su SHA-256.")
+    return mapa
+
+
+def instalar_hooks(carpeta: Path, tipo: str) -> None:
+    """Única operación que escribe en Git. Solo por solicitud explícita y sin reemplazar hooks."""
+    if not es_repo_git(carpeta):
+        raise ValueError("Se requiere un repositorio Git local.")
+    bare, raiz, prefijo = _contexto_repo_local(carpeta)
+    personalizado = subprocess.run(["git", "-C", str(raiz), "config", "--get", "core.hooksPath"],
+                                   env=_entorno_git(), capture_output=True)
+    if bare or prefijo or personalizado.returncode != 1:
+        raise ValueError("Usa la raíz de un checkout con hooks predeterminados.")
+    # _argumentos_git_local fuerza core.hooksPath al dispositivo nulo durante el análisis.
+    directorio = raiz / ".git" / "hooks"
+    if not (raiz / ".git").is_dir() or (raiz / ".git").is_symlink() or directorio.is_symlink():
+        raise ValueError("Directorio de hooks no compatible.")
+    comando = " ".join(shlex.quote(p) for p in (Path(sys.executable).as_posix(), "-I", Path(__file__).resolve().as_posix()))
+    programas = {
+        "pre-commit": "exec " + comando + " . --staged\n",
+        "pre-push": (
+            'head=$(git rev-parse --verify HEAD) || exit 3\n'
+            'enviar=0\n'
+            'while read -r origen sha destino anterior; do\n'
+            '  [ "$origen" = "(delete)" ] && continue\n'
+            '  [ "$sha" = "$head" ] || { echo "Sanigit requiere subir el HEAD revisado." >&2; exit 3; }\n'
+            '  enviar=1\n'
+            'done\n'
+            '[ "$enviar" = 1 ] || exit 0\n'
+            'exec ' + comando + ' .\n'
+        ),
+    }
+    nombres = list(programas) if tipo == "ambos" else [tipo]
+    directorio.mkdir(exist_ok=True)
+    for nombre in nombres:
+        if os.path.lexists(directorio / nombre):
+            raise FileExistsError("Ya existe un hook. Se conserva sin cambios.")
+    for nombre in nombres:
+        ruta = directorio / nombre
+        with ruta.open("x", encoding="utf-8", newline="\n") as salida:
+            salida.write("#!/bin/sh\nset -eu\n" + programas[nombre])
+            if hasattr(os, "fchmod"):
+                os.fchmod(salida.fileno(), 0o755)
+
+
+
+def _parser() -> argparse.ArgumentParser:
     for flujo in (sys.stdout, sys.stderr):
         if hasattr(flujo, "reconfigure"):
             flujo.reconfigure(errors="replace")
     parser = argparse.ArgumentParser(
-        prog="sanigit",
+        prog="sanigit", allow_abbrev=False,
         description="Audita un repositorio de git (carpeta local o URL) en busca de secretos y archivos sensibles, "
         "en la versión actual y en todo el historial. Nunca muestra el valor de un secreto.",
     )
@@ -2469,11 +2818,33 @@ def main(argv: Optional[List[str]] = None) -> int:
         metavar="ARCHIVO.json",
         help="Guarda los hallazgos reportados como baseline: huellas estables con sal aleatoria, sin valores de secretos.",
     )
+    parser.add_argument("--instalar-hooks", choices=("pre-commit", "pre-push", "ambos"),
+                        help="Instala hooks en la raíz local sin reemplazar los existentes. No ejecuta una auditoría.")
+    parser.add_argument("--fixtures-verificados", type=Path, help="Mapa externo de rutas sintéticas y SHA-256.")
     parser.add_argument("--version", action="version", version="sanigit " + VERSION)
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
     try:
-        args = parser.parse_args(argv)
+        args = _parser().parse_args(argv)
     except SystemExit as salida:
         return SALIDA_LIMPIA if salida.code in (0, None) else SALIDA_USO
+    return ejecutar_auditoria(args)
+
+
+def ejecutar_auditoria(args: argparse.Namespace) -> int:
+    if args.instalar_hooks:
+        if (es_url(args.objetivo) or args.json or args.csv or args.excluir or args.baseline or args.escribir_baseline
+                or args.staged or args.solo_actual or args.fixtures_verificados or args.umbral != "low"
+                or args.fallar_si_omitidos or args.permitir_omitidos or args.sin_huella or args.max_mb != MAX_MB_POR_DEFECTO):
+            return SALIDA_USO
+        try:
+            instalar_hooks(Path(args.objetivo).resolve(), args.instalar_hooks)
+            return SALIDA_LIMPIA
+        except (ValueError, OSError, FallaGit, RuntimeError) as error:
+            print(_escapar_control(str(error)), file=sys.stderr)
+            return SALIDA_FALLA
     if args.fallar_si_omitidos and args.permitir_omitidos:
         print("--fallar-si-omitidos y --permitir-omitidos son incompatibles.", file=sys.stderr)
         return SALIDA_USO
@@ -2505,6 +2876,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             umbral=args.umbral,
             staged=args.staged,
             sin_huella=args.sin_huella,
+            fixtures=_manifiesto_fixtures(args.fixtures_verificados) if args.fixtures_verificados else None,
             ids_baseline=ids,
             sal=sal,
         )
@@ -2524,7 +2896,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     imprimir(informe, args.umbral, archivo=destino_humano)
     if informe.suprimidos:
         print(
-            f"Suprimidas {informe.suprimidos} ocurrencia(s) con «sanigit:ignore» (no cuentan para el código de salida).",
+            f"Suprimidas {informe.suprimidos} ocurrencia(s) por marca o fixture verificado (no cuentan para el código de salida).",
             file=destino_humano,
         )
     if args.baseline is not None:
@@ -2551,7 +2923,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
     except (OSError, RuntimeError) as error:
         return _error_informe(error)
-    hay = any(ORDEN[h.gravedad] >= ORDEN[args.umbral] for h in informe.hallazgos)
+    hay = informe._paquete_incompleto or any(ORDEN[h.gravedad] >= ORDEN[args.umbral] for h in informe.hallazgos)
     if informe.omitidos_grandes:
         lista = ", ".join(_escapar_control(r) for r in informe.omitidos_grandes[:5])
         if args.permitir_omitidos:

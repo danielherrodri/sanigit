@@ -1,6 +1,6 @@
 # Exportación compatible con Harden v1
 
-Sanigit 1.0.4 conserva su archivo único y su CLI. El normalizador vive en Lacre.
+Sanigit 1.0.4 y 1.1.0 conservan su archivo único y su CLI. El normalizador vive en Lacre.
 Para una auditoría estática completa, ejecutar en un checkout limpio y fijar el SHA completo antes y después.
 Guardar la salida fuera del proyecto y usar un destino nuevo. Por ejemplo, en Bash con las rutas ya definidas,
 
