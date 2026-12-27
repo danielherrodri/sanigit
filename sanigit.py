@@ -1354,6 +1354,7 @@ class Informe:
     omitidos_grandes: List[str] = field(default_factory=list)
     avisos: List[str] = field(default_factory=list)
     suprimidos: int = 0  # Ocurrencias con marca y contenidos de fixtures verificados.
+    fixtures_verificados: int = 0  # Archivos sintéticos sellados por SHA-256 eximidos.
     ignorados_baseline: int = 0  # hallazgos omitidos porque su id figura en el baseline
     entradas_baseline: List[Dict] = field(default_factory=list, repr=False, compare=False)
     _sal: Optional[str] = field(default=None, repr=False, compare=False)
@@ -1381,6 +1382,7 @@ class Informe:
             "omitidos_por_tamano": self.omitidos_grandes,
             "avisos": self.avisos,
             "suprimidos": self.suprimidos,
+            "fixtures_verificados": self.fixtures_verificados,
             "ignorados_baseline": self.ignorados_baseline,
             "hallazgos": [{**_publico(h), "descripcion": h.descripcion} for h in self.hallazgos],
         }
@@ -2001,17 +2003,14 @@ def evaluar_archivo(
             "ignorados_baseline": ign_ruta,
         }
     if fixtures and archivo_id in fixtures and hashlib.sha256(datos).hexdigest() == fixtures[archivo_id]:
-        filas_ruta, ign_ruta = evaluar_ruta(
-            ruta, datos, ruta_base=archivo_id, hallazgos_contenido=[], sal=sal, ids_baseline=ids_baseline
-        )
         es_bin_fix = es_binario(normalizar_unicode(datos))
         return {
-            "ruta": filas_ruta,
+            "ruta": [],
             "contenido": [],
             "es_binario": es_bin_fix,
             "reconocido_binario": es_bin_fix,
             "suprimidos": 1,
-            "ignorados_baseline": ign_ruta,
+            "ignorados_baseline": 0,
         }
     datos_norm = normalizar_unicode(datos)
     es_bin = es_binario(datos_norm)
@@ -2067,7 +2066,10 @@ def _hallazgos_de_ruta(
     datos: Optional[bytes] = None,
     *,
     hallazgos_contenido: Optional[Union[List[Dict], List[Hallazgo]]] = None,
+    fixtures: Optional[Dict[str, str]] = None,
 ) -> List[Hallazgo]:
+    if datos is not None and fixtures and ruta in fixtures and hashlib.sha256(datos).hexdigest() == fixtures[ruta]:
+        return []
     filas, _ = evaluar_ruta(ruta, datos, hallazgos_contenido=hallazgos_contenido)  # type: ignore[arg-type]
     return [
         Hallazgo(f["gravedad"], f["categoria"], f["regla"], ruta, lugar=lugar, commit=commit, detector="ruta")
@@ -2173,6 +2175,7 @@ def _hallazgos_de_contenido(
 ) -> List[Hallazgo]:
     if ruta in informe._fixtures and hashlib.sha256(datos).hexdigest() == informe._fixtures[ruta]:
         informe.suprimidos += 1
+        informe.fixtures_verificados += 1
         return []
     if not interior and (ruta.lower().endswith((".zip",) + _TAR) or _es_tar_por_firma(datos, ruta)):
         return _inspeccionar_paquete(informe, datos, ruta, lugar, commit)
@@ -2275,7 +2278,9 @@ def auditar_carpeta(
         if hashes_por_ruta is not None:
             hashes_por_ruta[ruta] = hashes_archivo
         hallazgos_cont = _hallazgos_de_contenido(informe, datos, ruta, "actual")
-        informe.hallazgos.extend(_hallazgos_de_ruta(ruta, "actual", datos=datos, hallazgos_contenido=hallazgos_cont))
+        informe.hallazgos.extend(
+            _hallazgos_de_ruta(ruta, "actual", datos=datos, hallazgos_contenido=hallazgos_cont, fixtures=informe._fixtures)
+        )
         informe.hallazgos.extend(hallazgos_cont)
     return rutas_revisadas, blobs_revisados
 
@@ -2309,7 +2314,9 @@ def auditar_diferencias_head(
             hallazgo.commit = "HEAD"
 
     def revisar_ruta_head(ruta: str, datos: Optional[bytes], hallazgos_cont: Optional[List[Hallazgo]] = None) -> None:
-        for h in _hallazgos_de_ruta(ruta, "actual", commit="HEAD", datos=datos, hallazgos_contenido=hallazgos_cont):
+        for h in _hallazgos_de_ruta(
+            ruta, "actual", commit="HEAD", datos=datos, hallazgos_contenido=hallazgos_cont, fixtures=informe._fixtures
+        ):
             en_disco = hallazgos_ruta_disco.get((ruta, h.regla))
             if en_disco:
                 en_disco.commit = "HEAD"
@@ -2404,7 +2411,9 @@ def _auditar_objetos(repo: Path, informe: Informe, max_bytes: int, arbol: Dict[s
         for ruta in por_objeto[objeto]:
             informe.archivos_revisados += 1
             hallazgos_cont = _hallazgos_de_contenido(informe, datos, ruta, lugar, commit)
-            informe.hallazgos.extend(_hallazgos_de_ruta(ruta, lugar, commit, datos, hallazgos_contenido=hallazgos_cont))
+            informe.hallazgos.extend(
+                _hallazgos_de_ruta(ruta, lugar, commit, datos, hallazgos_contenido=hallazgos_cont, fixtures=informe._fixtures)
+            )
             informe.hallazgos.extend(hallazgos_cont)
 
 
@@ -2456,7 +2465,9 @@ def auditar_historial(
     ) -> None:
         if ruta in rutas_vistas or ruta not in indice.primer_commit_ruta:
             return
-        for h in _hallazgos_de_ruta(ruta, "historial", datos=datos, hallazgos_contenido=hallazgos_cont):
+        for h in _hallazgos_de_ruta(
+            ruta, "historial", datos=datos, hallazgos_contenido=hallazgos_cont, fixtures=informe._fixtures
+        ):
             if ORDEN[h.gravedad] < orden_minimo:
                 continue
             origen = indice.primer_commit_ruta[ruta]
@@ -2990,6 +3001,7 @@ def escribir_json(informe: Informe, ruta: Union[Path, str], umbral: str = "low")
         omitidos_grandes=informe.omitidos_grandes,
         avisos=informe.avisos,
         suprimidos=informe.suprimidos,
+        fixtures_verificados=informe.fixtures_verificados,
         ignorados_baseline=informe.ignorados_baseline,
     )
     contenido = json.dumps(filtrado.como_dict(), ensure_ascii=False, indent=2)
