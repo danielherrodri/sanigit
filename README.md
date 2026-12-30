@@ -58,6 +58,23 @@ rótalo (cámbialo en el proveedor) aunque ya lo hayas quitado de tus archivos l
 
 ---
 
+## Sanigit vs. Gitleaks
+
+![Gráfica comparativa: Sanigit vs. Gitleaks](docs/sanigit-vs-gitleaks.svg)
+
+| Dimensión | Sanigit v1.1 | Gitleaks v8 |
+| --- | --- | --- |
+| **Exposición del secreto por defecto** | **Zero-Leak por defecto:** jamás muestra ni guarda el valor (`HMAC-SHA256` efímero o `--sin-huella`). | Imprime y exporta el valor en claro salvo que indiques `--redact`. |
+| **Alcance Git en una corrida** | Unifica **disco + `HEAD` + historial completo** y revisa salidas de build ignoradas (`dist/`, `.next/`, `.astro/`, `build/`, `src-tauri/target/release`). | Separa `gitleaks git` (parches `git log -p`) y `gitleaks dir`. |
+| **Semántica de apps modernas** | Distingue rol de JWT de Supabase (`anon` vs `service_role`), contexto Firebase/Maps, variables públicas (`VITE_`, `NEXT_PUBLIC_`, etc.), políticas SQL **RLS**, configs de agentes IA/MCP y tokens de Mercado Pago. | Detección generalista basada principalmente en regex y entropía. |
+| **Archivos sensibles y comprimidos** | 18 reglas de ruta (`.env`, `.sqlite`, perfiles de navegador, `.p12`, descarte de Keynote `.key`) + `public-sourcemap`; inspecciona **ZIP/TAR en memoria por defecto** y falla si un archivo supera `--max-mb`. | Enfocado en contenido; la inspección de comprimidos (`--max-archive-depth`) viene desactivada por defecto (`0`). |
+| **Distribución y aislamiento** | 1 archivo Python 3.8+ (`stdlib` + `git`), sin PyPI ni compilación, postura *fail-closed*, API Python en proceso y subprocesos Git endurecidos. | Binario Go portátil (sin dependencias en runtime), con Docker, Homebrew y GitHub Action oficial. |
+| **Catálogo, velocidad XL y formatos empresariales** | ~45 reglas focalizadas (base + contextuales), Python en un solo hilo y salida JSON / CSV / Harden v1. | **~160+ proveedores**, binario Go concurrente mucho más rápido en monorepos enormes, `.gitleaks.toml` declarativo, **SARIF** y JUnit. |
+
+> **Cuándo elegir cada uno:** usa **Sanigit** si priorizas privacidad Zero-Leak por defecto, auditorías de apps SaaS/web/IA modernas (incluyendo RLS y builds compilados), cero dependencias y postura estricta *fail-closed*. Usa **Gitleaks** (o combínalos en CI) si necesitas el catálogo más amplio de proveedores, velocidad máxima en monorepos muy grandes, reglas `.toml` personalizadas o integración nativa SARIF.
+
+---
+
 ## Instalación y ejecución rápida
 
 Requisitos: **Python 3.8+** y **`git`** en el `PATH` (Linux, macOS o Windows).
