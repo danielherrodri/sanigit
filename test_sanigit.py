@@ -827,6 +827,19 @@ class TestHuellaHmacM8(unittest.TestCase):
         }
         self.assertEqual(len(salidas), 2)
 
+    def test_huella_e_id_base_usan_pbkdf2_hmac(self) -> None:
+        import hashlib
+
+        valor = b"hunter2hunter2"
+        self.assertGreaterEqual(va._ITERACIONES_KDF, 100_000)
+        esperado = hashlib.pbkdf2_hmac("sha256", valor, va._CLAVE_HUELLA, va._ITERACIONES_KDF, dklen=16).hex()[:12]
+        self.assertEqual(va.huella(valor), esperado)
+        sal = "ab" * 16
+        partes = (valor, b"app.py", b"github-token")
+        carga = b"".join(len(campo).to_bytes(8, "big") + campo for campo in partes)
+        esperado_id = hashlib.pbkdf2_hmac("sha256", carga, bytes.fromhex(sal), va._ITERACIONES_KDF, dklen=16).hex()[:12]
+        self.assertEqual(va._id_base(sal, valor, "app.py", "github-token"), esperado_id)
+
 
 class TestDistBuildFueraDeGitM3(unittest.TestCase):
     def test_dist_y_build_se_revisan_fuera_de_git(self) -> None:
@@ -874,6 +887,25 @@ class TestReferenciaM4(unittest.TestCase):
                 self.assertEqual(self._res(valor), [])
         sq = va.escanear_contenido(b"password = 'env(\"DB_PASSWORD\")'\n", "app.py")
         self.assertEqual([h for h in sq if h["categoria"] == va.GENERICA], [])
+
+    def test_sin_redos_en_referencias_y_llamadas_largas(self) -> None:
+        import time
+
+        for ref in ("getenv()", 'get_secret("DB_PASS", 1)'):
+            with self.subTest(ref=ref):
+                self.assertEqual(self._res(ref), [])
+        self.assertTrue(self._res("Passw0rd(12345)"))
+        payloads = (
+            b"getenv(" + b" " * 20_000 + b"!",
+            b"${a" * 10_000,
+            b"$(a" * 10_000,
+            b"{{a" * 10_000,
+        )
+        t0 = time.perf_counter()
+        for payload in payloads:
+            va.parece_aleatorio(payload, 3.0)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.25, f"REFERENCIA demasiado lenta: {elapsed:.3f}s")
 
 
 class TestSalidasConRutaInvalidaB1(unittest.TestCase):

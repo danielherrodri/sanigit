@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""Sanigit 1.1.0 · auditoría de un repositorio desde la consola.
+r"""Sanigit 1.1.1 · auditoría de un repositorio desde la consola.
 
 Revisa un repositorio de git (una carpeta local o una URL) y busca:
 
@@ -9,7 +9,7 @@ Revisa un repositorio de git (una carpeta local o una URL) y busca:
 - y lo mismo en HEAD y en todo el historial, no solo en los archivos actuales en disco.
 
 Nunca imprime ni guarda el valor de un secreto: solo dice dónde está (archivo, línea, commit) y qué es.
-Lo único que muestra de cada secreto es una huella corta (HMAC-SHA256 con una clave aleatoria de cada
+Lo único que muestra de cada secreto es una huella corta (PBKDF2-HMAC-SHA256 con una sal aleatoria de cada
 ejecución) para reconocer el mismo secreto repetido en varios lugares dentro de un mismo informe.
 
 Solo usa Python estándar (3.8 o más) y el comando ``git``. Funciona en Windows, macOS y Linux.
@@ -40,8 +40,8 @@ import tarfile
 import zipfile
 import zlib
 import csv
+from functools import lru_cache
 import hashlib
-import hmac
 import io
 import json
 import math
@@ -60,7 +60,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import BinaryIO, Dict, Iterator, List, Optional, Set, TextIO, Tuple, Union
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 __version__ = VERSION
 SALIDA_LIMPIA, SALIDA_HALLAZGOS, SALIDA_USO, SALIDA_FALLA = 0, 1, 2, 3
 GRAVEDADES = ("low", "medium", "high", "critical")
@@ -95,14 +95,66 @@ MARCADOR_AQUI = re.compile(rb"(?i)(?:^|[^A-Za-z0-9])(?:here|aqui)(?:$|[^A-Za-z0-
 # Solo referencias inequívocas a variables, plantillas o llamadas; un valor como «$Tr0ngPassw0rd9»,
 # «Passw0rd(12345)» o «{Xk9#mP2!}» es una contraseña real y no debe descartarse.
 REFERENCIA = re.compile(
-    rb"\$\{[^}\r\n]+\}|\$\([^)\r\n]+\)|\{\{[^}\r\n]+\}\}|"
-    rb"^\$(?:[A-Z_][A-Z0-9_]*|[a-z_][a-z0-9_]*)$|^%[A-Za-z_]\w*%$|^\{(?:env|file):[^{}]+\}$|"
-    rb"^\{[A-Za-z_][\w.]*\}$|"
-    rb"^(?:os\.environ|process\.env|ENV|env|environ)\[[^\]\r\n]+\]$|"
-    rb"^[A-Za-z_][\w.]*\(\s*(?:(?:[\"'][^\"'\r\n]*[\"']|[A-Za-z_][\w.]*)"
-    rb"(?:\s*,\s*(?:[\"'][^\"'\r\n]*[\"']|[A-Za-z_][\w.]*|\d+))*)?\s*\)$|"
-    rb"^[A-Za-z][A-Za-z0-9+.-]*://[^@]*$|^(?:\./|~/)"
+    rb"\$\{[^{}\r\n]+\}|\$\([^()\r\n]+\)|\{\{[^{}\r\n]+\}\}|"
+    rb"\A\$(?:[A-Z_][A-Z0-9_]*|[a-z_][a-z0-9_]*)\Z|\A%[A-Za-z_]\w*%\Z|\A\{(?:env|file):[^{}\r\n]+\}\Z|"
+    rb"\A\{[A-Za-z_][\w.]*\}\Z|"
+    rb"\A(?:os\.environ|process\.env|ENV|env|environ)\[[^\[\]\r\n]+\]\Z|"
+    rb"\A[A-Za-z][A-Za-z0-9+.-]*://[^@\r\n]*\Z|\A(?:\./|~/)"
 )
+_IDENT_REFERENCIA = re.compile(rb"\A[A-Za-z_][\w.]*\Z")
+
+
+def _es_llamada_referencia(valor: bytes) -> bool:
+    """Reconoce llamadas como getenv(KEY) o env("KEY", 1) en tiempo O(n) sin backtracking."""
+    if not valor.endswith(b")"):
+        return False
+    apertura = valor.find(b"(")
+    if apertura <= 0 or not _IDENT_REFERENCIA.match(valor[:apertura]):
+        return False
+    cuerpo = valor[apertura + 1 : -1]
+    n = len(cuerpo)
+    i = 0
+    while i < n and cuerpo[i] in b" \t\r\n":
+        i += 1
+    if i == n:
+        return True
+    indice_arg = 0
+    while True:
+        if i >= n:
+            return False
+        ch = cuerpo[i]
+        if ch in (34, 39):
+            i += 1
+            while i < n and cuerpo[i] not in (34, 39, 10, 13):
+                i += 1
+            if i >= n or cuerpo[i] not in (34, 39):
+                return False
+            i += 1
+        elif (65 <= ch <= 90) or (97 <= ch <= 122) or ch == 95:
+            i += 1
+            while i < n and (
+                (48 <= cuerpo[i] <= 57)
+                or (65 <= cuerpo[i] <= 90)
+                or (97 <= cuerpo[i] <= 122)
+                or cuerpo[i] in (95, 46)
+            ):
+                i += 1
+        elif indice_arg > 0 and (48 <= ch <= 57):
+            i += 1
+            while i < n and (48 <= cuerpo[i] <= 57):
+                i += 1
+        else:
+            return False
+        while i < n and cuerpo[i] in b" \t\r\n":
+            i += 1
+        if i == n:
+            return True
+        if cuerpo[i] != 44:
+            return False
+        i += 1
+        while i < n and cuerpo[i] in b" \t\r\n":
+            i += 1
+        indice_arg += 1
 ACCESO_ATRIBUTO = re.compile(rb"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$")
 ACCESO_PREFIJO_COMUN = re.compile(rb"(?i)^(?:self|this|cls|process|import|os|sys|env|config|settings|app|req|ctx)\.")
 PASSPHRASE_SEPARADORES = re.compile(rb"^[A-Za-z]+(?:[-_.][A-Za-z]+){2,}$")
@@ -822,7 +874,7 @@ def _grupo_valor(coincidencia: re.Match[bytes]) -> Union[str, int]:
 
 def parece_aleatorio(valor: bytes, minimo: float) -> bool:
     """Distingue un secreto real de marcadores, rutas o identificadores comunes."""
-    if MARCADOR.match(valor) or REFERENCIA.search(valor):
+    if MARCADOR.match(valor) or REFERENCIA.search(valor) or _es_llamada_referencia(valor):
         return False
     valor_entropia = entropia(valor)
     if MARCADOR_AQUI.search(valor) and valor_entropia < 4.2:
@@ -883,26 +935,31 @@ def es_binario(datos: bytes) -> bool:
     return b"\0" in datos
 
 
-# Clave aleatoria por ejecución: la huella es estable dentro de un mismo informe, pero no se puede
-# confirmar por diccionario (no es un SHA-256 sin sal) ni correlacionar entre corridas distintas.
+# Sal aleatoria por ejecución: la huella es estable dentro de un mismo informe, pero costosa de atacar
+# por diccionario offline (PBKDF2-HMAC-SHA256) e incorrelacionable entre corridas distintas.
 _CLAVE_HUELLA = os.urandom(32)
+_ITERACIONES_KDF = 100_000
+
+
+@lru_cache(maxsize=4096)
+def _derivar_kdf(carga: bytes, sal_bytes: bytes) -> str:
+    return hashlib.pbkdf2_hmac("sha256", carga, sal_bytes, _ITERACIONES_KDF, dklen=16).hex()[:12]
 
 
 def huella(valor: bytes) -> str:
-    """HMAC-SHA256 truncado con clave por ejecución: reconoce el mismo secreto en varios lugares sin revelarlo."""
-    return hmac.new(_CLAVE_HUELLA, valor, hashlib.sha256).hexdigest()[:12]
+    """PBKDF2-HMAC-SHA256 truncado con sal aleatoria por ejecución: reconoce el mismo secreto en varios lugares sin revelarlo."""
+    return _derivar_kdf(valor, _CLAVE_HUELLA)
 
 
 def _id_base(sal: str, secreto: bytes, archivo: str, regla: str) -> str:
-    """Identificador estable para el baseline: HMAC-SHA256 con la sal del baseline sobre secreto + archivo + regla.
+    """Identificador estable para el baseline: PBKDF2-HMAC-SHA256 con la sal del baseline sobre secreto + archivo + regla.
 
-    Es determinista con la misma sal (así se reconoce el mismo hallazgo en otra ejecución) y no permite recuperar
-    el secreto. Cada campo va precedido de su longitud para que no haya ambigüedad entre ellos.
+    Es determinista con la misma sal (así se reconoce el mismo hallazgo en otra ejecución), encarece ataques de
+    diccionario offline y no permite recuperar el secreto. Cada campo va precedido de su longitud para que no haya ambigüedad.
     """
-    h = hmac.new(bytes.fromhex(sal), digestmod=hashlib.sha256)
-    for campo in (secreto, archivo.encode("utf-8", "surrogatepass"), regla.encode("utf-8")):
-        h.update(len(campo).to_bytes(8, "big") + campo)
-    return h.hexdigest()[:12]
+    partes = (secreto, archivo.encode("utf-8", "surrogatepass"), regla.encode("utf-8"))
+    carga = b"".join(len(campo).to_bytes(8, "big") + campo for campo in partes)
+    return _derivar_kdf(carga, bytes.fromhex(sal))
 
 
 def _lineas_con_marca(datos: bytes) -> Set[int]:
@@ -3161,7 +3218,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sin-huella",
         action="store_true",
-        help="No incluye la huella (HMAC-SHA256 truncado con clave por ejecución) de cada secreto en la salida "
+        help="No incluye la huella (PBKDF2-HMAC-SHA256 truncado con sal por ejecución) de cada secreto en la salida "
         "(más privacidad; impide correlacionar el mismo secreto entre varias ubicaciones).",
     )
     parser.add_argument(

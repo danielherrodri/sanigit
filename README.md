@@ -6,14 +6,14 @@
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](https://github.com/danielherrodri/sanigit/blob/main/pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-10B981)](https://github.com/danielherrodri/sanigit/blob/main/sanigit.py)
 [![100% Offline](https://img.shields.io/badge/runtime-100%25%20offline-0EA5E9)](#por-qué-sanigit)
-[![Version v1.1.0](https://img.shields.io/badge/release-v1.1.0-F59E0B)](https://github.com/danielherrodri/sanigit/releases/tag/v1.1.0)
+[![Version v1.1.1](https://img.shields.io/badge/release-v1.1.1-F59E0B)](https://github.com/danielherrodri/sanigit/releases/tag/v1.1.1)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6366F1)](https://github.com/danielherrodri/sanigit/blob/main/LICENSE)
 
 ---
 
-## Novedades de la versión 1.1.0
+## Novedades de la versión 1.1.1
 
-El módulo sigue siendo un archivo MIT independiente compatible con Python 3.8+ y Git.
+La versión `1.1.1` corrige las 3 alertas de CodeQL (analizador lineal $O(n)$ sin backtracking en referencias y migración de huellas/baseline a `PBKDF2-HMAC-SHA256` con `100 000` iteraciones), alinea la documentación con el motor `1.1` y habilita la publicación automática en **PyPI**. El módulo sigue siendo un archivo MIT independiente compatible con Python 3.8+ y Git.
 
 El análisis distingue referencias públicas del frontend, literales sensibles de administración, IA o BaaS, roles declarados en JWT de Supabase y políticas SQL permisivas. Las variables de Vite, Next, React, Expo, Nuxt y otros entornos públicos se revisan sin ejecutar la aplicación. El rol del JWT se lee sin validar su firma. Las políticas se evalúan como indicios estáticos. Un aviso de falta de cobertura requiere revisar las migraciones o el panel. También se reconocen credenciales de agentes y MCP, webhooks de Stripe y Mercado Pago de producción o prueba.
 
@@ -52,7 +52,7 @@ rótalo (cámbialo en el proveedor) aunque ya lo hayas quitado de tus archivos l
   1. **Árbol de trabajo en disco** (incluyendo archivos sin seguimiento no ignorados por `.gitignore`).
   2. **`HEAD` confirmado** (distingue secretos sin commit de secretos ya confirmados en `HEAD`, incluso si fueron modificados o borrados localmente sin hacer commit).
   3. **Historial completo de Git** (`--all` en streaming vía `git rev-list` + `git cat-file --batch`), atribuyendo cada hallazgo al primer commit y ruta original donde apareció, tanto en repositorios SHA-1 como SHA-256.
-- **Diseño *Zero-Leak* por defecto:** jamás almacena, imprime ni exporta el valor en claro de un secreto. Solo reporta ubicación (`archivo`, `linea`, `commit`, `autor`, `fecha`) y una `huella` de 12 caracteres hexadecimales (`HMAC-SHA256` con una clave aleatoria generada en cada ejecución) para correlacionar el mismo secreto repetido entre archivos o commits **dentro del mismo informe**. Como la clave cambia en cada corrida y nunca se guarda, la huella no permite confirmar contraseñas por diccionario ni correlacionar informes de corridas distintas. Para máxima privacidad, usa `--sin-huella`. Redacta además credenciales embebidas en URLs (`https://***@host` y tokens en la query como `?token=` o `?access_token=`).
+- **Diseño *Zero-Leak* por defecto:** jamás almacena, imprime ni exporta el valor en claro de un secreto. Solo reporta ubicación (`archivo`, `linea`, `commit`, `autor`, `fecha`) y una `huella` de 12 caracteres hexadecimales (`PBKDF2-HMAC-SHA256`, `100 000` iteraciones con una sal aleatoria generada en cada ejecución) para correlacionar el mismo secreto repetido entre archivos o commits **dentro del mismo informe**. Como la sal cambia en cada corrida y nunca se guarda, la huella encarece ataques por diccionario e impide correlacionar informes de corridas distintas. Para máxima privacidad, usa `--sin-huella`. Redacta además credenciales embebidas en URLs (`https://***@host` y tokens en la query como `?token=` o `?access_token=`).
 - **Subprocesos Git endurecidos y sin *deadlocks*:** desactiva hooks (`core.hooksPath`), `fsmonitor`, `sshCommand`, reemplazos de objetos (`--no-replace-objects`), prompts interactivos, `pager`/`gpg`/firma (`log.showSignature=false`), y red (`protocol.allow=never` en local; `protocol.ext.allow=never`, `timeout` de 180 s y `ssh -o BatchMode=yes` al clonar URLs). Sanea variables de entorno peligrosas (`GIT_DIR`, `GIT_SSH_COMMAND`, `GIT_EXTERNAL_DIFF`…) y fija `GIT_CONFIG_NOSYSTEM=1`. No fuerza `safe.directory=*`: un error de propiedad devuelve código `3`. Drena `stderr` en hilos dedicados para evitar bloqueos de tuberías en repositorios de gran volumen.
 - **Piping limpio (`stdout`/`stderr`) y CSV seguro para Excel:** cuando exportas con `--json -` o `--csv -`, la carga estructurada va a `stdout` y el resumen humano pasa automáticamente a `stderr` para no romper tuberías (`| jq`). La exportación CSV neutraliza *CSV Formula Injection* anteponiendo `'` a celdas que comiencen con `=`, `+`, `-`, `@`, `\t` o `\r`.
 
@@ -64,11 +64,11 @@ rótalo (cámbialo en el proveedor) aunque ya lo hayas quitado de tus archivos l
 
 | Dimensión | Sanigit v1.1 | Gitleaks v8 |
 | --- | --- | --- |
-| **Exposición del secreto por defecto** | **Zero-Leak por defecto:** jamás muestra ni guarda el valor (`HMAC-SHA256` efímero o `--sin-huella`). | Imprime y exporta el valor en claro salvo que indiques `--redact`. |
+| **Exposición del secreto por defecto** | **Zero-Leak por defecto:** jamás muestra ni guarda el valor (`PBKDF2-HMAC-SHA256` efímero o `--sin-huella`). | Imprime y exporta el valor en claro salvo que indiques `--redact`. |
 | **Alcance Git en una corrida** | Unifica **disco + `HEAD` + historial completo** y revisa salidas de build ignoradas (`dist/`, `.next/`, `.astro/`, `build/`, `src-tauri/target/release`). | Separa `gitleaks git` (parches `git log -p`) y `gitleaks dir`. |
 | **Semántica de apps modernas** | Distingue rol de JWT de Supabase (`anon` vs `service_role`), contexto Firebase/Maps, variables públicas (`VITE_`, `NEXT_PUBLIC_`, etc.), políticas SQL **RLS**, configs de agentes IA/MCP y tokens de Mercado Pago. | Detección generalista basada principalmente en regex y entropía. |
 | **Archivos sensibles y comprimidos** | 18 reglas de ruta (`.env`, `.sqlite`, perfiles de navegador, `.p12`, descarte de Keynote `.key`) + `public-sourcemap`; inspecciona **ZIP/TAR en memoria por defecto** y falla si un archivo supera `--max-mb`. | Enfocado en contenido; la inspección de comprimidos (`--max-archive-depth`) viene desactivada por defecto (`0`). |
-| **Distribución y aislamiento** | 1 archivo Python 3.8+ (`stdlib` + `git`), sin PyPI ni compilación, postura *fail-closed*, API Python en proceso y subprocesos Git endurecidos. | Binario Go portátil (sin dependencias en runtime), con Docker, Homebrew y GitHub Action oficial. |
+| **Distribución y aislamiento** | 1 archivo Python 3.8+ (`stdlib` + `git`), sin dependencias en runtime ni compilación, postura *fail-closed*, API Python en proceso y subprocesos Git endurecidos. | Binario Go portátil (sin dependencias en runtime), con Docker, Homebrew y GitHub Action oficial. |
 | **Catálogo, velocidad XL y formatos empresariales** | ~45 reglas focalizadas (base + contextuales), Python en un solo hilo y salida JSON / CSV / Harden v1. | **~160+ proveedores**, binario Go concurrente mucho más rápido en monorepos enormes, `.gitleaks.toml` declarativo, **SARIF** y JUnit. |
 
 > **Cuándo elegir cada uno:** usa **Sanigit** si priorizas privacidad Zero-Leak por defecto, auditorías de apps SaaS/web/IA modernas (incluyendo RLS y builds compilados), cero dependencias y postura estricta *fail-closed*. Usa **Gitleaks** (o combínalos en CI) si necesitas el catálogo más amplio de proveedores, velocidad máxima en monorepos muy grandes, reglas `.toml` personalizadas o integración nativa SARIF.
@@ -82,17 +82,24 @@ Requisitos: **Python 3.8+** y **`git`** en el `PATH` (Linux, macOS o Windows).
 ### 1. Ejecución efímera sin instalar (`uvx`)
 
 ```bash
-uvx --from git+https://github.com/danielherrodri/sanigit@v1.1.0 sanigit .
+# Desde PyPI
+uvx sanigit .
+
+# Alternativa directa desde GitHub (fijada al tag)
+uvx --from git+https://github.com/danielherrodri/sanigit@v1.1.1 sanigit .
 ```
 
 ### 2. Instalación aislada como CLI global (`pipx` / `pip`)
 
 ```bash
-# Recomendado: entorno aislado con pipx
-pipx install git+https://github.com/danielherrodri/sanigit@v1.1.0
+# Recomendado: entorno aislado con pipx desde PyPI
+pipx install sanigit
 
 # Alternativa con pip en un entorno virtual
-python3 -m pip install git+https://github.com/danielherrodri/sanigit@v1.1.0
+python3 -m pip install sanigit
+
+# Alternativa directa desde GitHub (fijada al tag)
+pipx install git+https://github.com/danielherrodri/sanigit@v1.1.1
 
 sanigit .
 ```
@@ -102,8 +109,8 @@ sanigit .
 **Linux / macOS:**
 
 ```bash
-curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.1.0/sanigit.py
-curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.1.0/SHA256SUMS.txt
+curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.1.1/sanigit.py
+curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.1.1/SHA256SUMS.txt
 grep "  sanigit.py$" SHA256SUMS.txt | sha256sum -c -
 python3 sanigit.py .
 ```
@@ -111,7 +118,7 @@ python3 sanigit.py .
 **Windows (PowerShell):**
 
 ```powershell
-$base = "https://github.com/danielherrodri/sanigit/releases/download/v1.1.0"
+$base = "https://github.com/danielherrodri/sanigit/releases/download/v1.1.1"
 irm "$base/sanigit.py" -OutFile sanigit.py
 irm "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
 
@@ -122,7 +129,7 @@ if ($actual -ne $esperado) { throw "Checksum SHA-256 inválido para sanigit.py" 
 python .\sanigit.py .
 ```
 
-> **Nota (repositorios públicos vs privados):** los comandos anteriores consumen directamente los assets públicos del Release. Si alojas un mirror o fork privado, descarga y verifica los mismos artefactos autenticándote con GitHub CLI (`gh release download v1.1.0 -R org/sanigit -p "sanigit.py" -p "SHA256SUMS.txt"`) o enviando `Authorization: Bearer $GH_TOKEN`.
+> **Nota (repositorios públicos vs privados):** los comandos anteriores consumen directamente los assets públicos del Release. Si alojas un mirror o fork privado, descarga y verifica los mismos artefactos autenticándote con GitHub CLI (`gh release download v1.1.1 -R org/sanigit -p "sanigit.py" -p "SHA256SUMS.txt"`) o enviando `Authorization: Bearer $GH_TOKEN`.
 
 ---
 
@@ -230,7 +237,7 @@ if command -v sanigit >/dev/null 2>&1; then
 elif [ -f "./sanigit.py" ]; then
   exec python3 ./sanigit.py . --staged --umbral high
 else
-  echo "sanigit no está instalado. Instálalo con: pipx install git+https://github.com/danielherrodri/sanigit@v1.1.0" >&2
+  echo "sanigit no está instalado. Instálalo con: pipx install git+https://github.com/danielherrodri/sanigit@v1.1.1" >&2
   exit 1
 fi
 ```
@@ -265,10 +272,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Descargar y verificar Sanigit v1.1.0
+      - name: Descargar y verificar Sanigit v1.1.1
         run: |
-          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.1.0/sanigit.py
-          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.1.0/SHA256SUMS.txt
+          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.1.1/sanigit.py
+          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.1.1/SHA256SUMS.txt
           grep "  sanigit.py$" SHA256SUMS.txt | sha256sum -c -
 
       - name: Ejecutar auditoría (bloquea en gravedad ALTA o CRÍTICA)
@@ -303,12 +310,12 @@ sanigit [-h] [--solo-actual] [--staged] [--umbral {low,medium,high,critical}]
 | `--excluir PATRON` | `[]` | Excluye rutas que coincidan con el patrón (`fnmatch`, repetible). Un patrón sin `/` aplica en cualquier nivel como en `.gitignore` (`--excluir fixtures` excluye `fixtures/`, `src/fixtures/`…); con `/` se ancla a la raíz (`tests/*`). En Windows y macOS no distingue mayúsculas. |
 | `--fallar-si-omitidos` | `True` | Ya es el comportamiento por defecto; se conserva por compatibilidad con scripts existentes. |
 | `--permitir-omitidos` | `False` | No falla por archivos sin revisar por dentro (más de `--max-mb`); solo los reporta. Úsalo a conciencia. |
-| `--sin-huella` | `False` | Omite la huella (`HMAC-SHA256` con clave por ejecución) de cada secreto en la salida (más privacidad; impide correlacionar el mismo secreto en varias ubicaciones). |
+| `--sin-huella` | `False` | Omite la huella (`PBKDF2-HMAC-SHA256`, `100 000` iteraciones con sal por ejecución) de cada secreto en la salida (más privacidad; impide correlacionar el mismo secreto en varias ubicaciones). |
 | `--baseline ARCHIVO.json` | — | Omite los hallazgos ya registrados en ese baseline (creado con `--escribir-baseline`). Solo los hallazgos **nuevos** aparecen en el informe y cuentan para el código de salida. Si el archivo no existe o no es un baseline válido, sale con código `2`. El resumen indica cuántos se ignoraron (`ignorados_baseline` en el JSON). |
-| `--escribir-baseline ARCHIVO.json` | — | Crea un archivo nuevo de baseline con los hallazgos reportados (tras `--umbral` y `--excluir`); si el destino ya existe, termina con código `3` sin sobrescribirlo. Cada entrada lleva un `id` estable: HMAC-SHA256 truncado con una sal aleatoria guardada en el propio archivo, sobre el valor del secreto + archivo + regla. El archivo **nunca contiene el valor de un secreto**. Puede combinarse con `--baseline` hacia una ruta nueva (reutiliza su sal). |
+| `--escribir-baseline ARCHIVO.json` | — | Crea un archivo nuevo de baseline con los hallazgos reportados (tras `--umbral` y `--excluir`); si el destino ya existe, termina con código `3` sin sobrescribirlo. Cada entrada lleva un `id` estable: `PBKDF2-HMAC-SHA256` (`100 000` iteraciones) truncado con una sal aleatoria guardada en el propio archivo, sobre el valor del secreto + archivo + regla. El archivo **nunca contiene el valor de un secreto**. Puede combinarse con `--baseline` hacia una ruta nueva (reutiliza su sal). |
 | `--instalar-hooks {pre-commit,pre-push,ambos}` | — | Instala hooks en `.git/hooks/` de la raíz local sin sobrescribir hooks existentes ni ejecutar una auditoría (incompatible con flags de escaneo). |
 | `--fixtures-verificados ARCHIVO.json` | — | Manifiesto JSON externo (`{ruta: sha256}`) para eximir el contenido de fixtures sintéticos bajo `tests/fixtures/security_synthetic/` o `tests/fixtures/saas_security_synthetic/`. |
-| `--version` | — | Muestra la versión (`sanigit 1.1.0`) y termina con código `0`. |
+| `--version` | — | Muestra la versión (`sanigit 1.1.1`) y termina con código `0`. |
 | `-h`, `--help` | — | Muestra la ayuda del CLI y termina con código `0`. |
 
 ### Supresión en línea (`sanigit:ignore`) y baseline
@@ -338,7 +345,7 @@ $ sanigit . --umbral high --json - | jq '{herramienta, resumen, primer_hallazgo:
 
 ```json
 {
-  "herramienta": "sanigit 1.1.0",
+  "herramienta": "sanigit 1.1.1",
   "resumen": {
     "critical": 2,
     "high": 0,
