@@ -391,13 +391,9 @@ python3 -B sanigit.py . --solo-actual
 
 ### Publicar una nueva versión
 
-1. Actualiza la única fuente de verdad: la constante `VERSION` en `sanigit.py` (`pyproject.toml` la lee de ahí vía `dynamic = ["version"]`, `attr = "sanigit.VERSION"`).
-2. Confirma los cambios en `main`, crea un tag anotado `v<VERSION>` coincidente y empújalo:
-   ```bash
-   git tag -a v1.1.0 -m "Release v1.1.0"
-   git push origin main --follow-tags
-   ```
-3. El workflow **CI y Release** (`.github/workflows/release.yml`) ejecutará la matriz de tests en Ubuntu (Python 3.8, 3.11, 3.13), Windows (3.11, 3.13) y macOS (3.11, 3.13), validará que el tag coincida exactamente con `sanigit.VERSION`, probará el `.whl` en un entorno limpio y publicará el GitHub Release con `sanigit.py`, `.whl`, `.tar.gz` y `SHA256SUMS.txt`.
+1. En la rama `dev`, actualiza la única fuente de verdad: la constante `VERSION` en `sanigit.py` (`pyproject.toml` la lee automáticamente vía `dynamic = ["version"]`, `attr = "sanigit.VERSION"`) y, si modificaste `sanigit.py`, regenera `SHA256SUMS.txt` (`sha256sum sanigit.py > SHA256SUMS.txt`).
+2. Abre y fusiona el Pull Request `dev` → `main`.
+3. Al mezclarse en `main`, el workflow **CI y Release** (`.github/workflows/release.yml`) ejecuta la matriz de tests en Ubuntu, Windows y macOS, resincroniza automáticamente la rama `dev` con `main` y, cuando `v<VERSION>` es nueva, construye `.whl` y `.tar.gz`, valida el wheel en un entorno limpio, firma las atestaciones **SLSA Build Provenance**, crea el tag `v<VERSION>`, publica el **GitHub Release** (`sanigit.py`, `.whl`, `.tar.gz` y `SHA256SUMS.txt`) y publica el paquete en **PyPI** mediante *Trusted Publishing* (OIDC + PEP 740). *(Si un merge en `main` no incrementa `VERSION`, el workflow pasa los tests y omite el release sin error).*
 
 ---
 

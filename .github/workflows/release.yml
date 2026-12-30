@@ -6,13 +6,20 @@ on:
     tags: ["v*"]
   pull_request:
     branches: ["main", "dev"]
+  workflow_dispatch:
+    inputs:
+      publicar_pypi:
+        description: "Publicar la versión actual de main en PyPI (tras configurar Trusted Publishing)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/heads/main' }}
 
 jobs:
   test:
@@ -55,12 +62,55 @@ jobs:
       - name: Auto-auditoría del repositorio
         run: python sanigit.py . --solo-actual
 
+  sync-dev:
+    name: Sincronizar rama dev con main
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Recrear o avanzar dev por fast-forward a main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          MAIN_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          if ! dev_sha=$(gh api "repos/${REPO}/git/ref/heads/dev" --jq '.object.sha' 2>/dev/null); then
+            echo "La rama dev no existe tras el merge; recreándola en ${MAIN_SHA}..."
+            gh api -X POST "repos/${REPO}/git/refs" \
+              -f ref="refs/heads/dev" \
+              -f sha="${MAIN_SHA}" >/dev/null
+            echo "Rama dev recreada en ${MAIN_SHA}."
+            exit 0
+          fi
+          if [ "${dev_sha}" = "${MAIN_SHA}" ]; then
+            echo "dev ya apunta a ${MAIN_SHA}."
+            exit 0
+          fi
+          estado=$(gh api "repos/${REPO}/compare/${dev_sha}...${MAIN_SHA}" --jq '.status')
+          if [ "${estado}" = "ahead" ]; then
+            gh api -X PATCH "repos/${REPO}/git/refs/heads/dev" \
+              -f sha="${MAIN_SHA}" \
+              -F force=false >/dev/null
+            echo "Rama dev avanzada por fast-forward a ${MAIN_SHA}."
+          else
+            echo "Aviso: dev (${dev_sha}) tiene commits propios (estado: ${estado}); no se sobrescribe."
+          fi
+
   release:
     name: Construir y publicar Release
     needs: test
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publicar_pypi && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      publicar_pypi: ${{ steps.meta.outputs.publicar_pypi }}
+      tag: ${{ steps.meta.outputs.tag }}
     permissions:
       contents: write
       id-token: write
@@ -77,29 +127,133 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Verificar coincidencia entre tag y VERSION
+      - name: Determinar versión y modo de publicación
+        id: meta
         env:
-          TAG_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          FORZAR_PYPI: ${{ inputs.publicar_pypi }}
         run: |
           python - <<'PY'
           import os
+          import subprocess
           import sanigit
 
-          esperado = "v" + sanigit.VERSION
-          actual = os.environ["TAG_NAME"]
-          if actual != esperado:
+          tag = "v" + sanigit.VERSION
+          ref = os.environ["REF"]
+          ref_name = os.environ["REF_NAME"]
+          event = os.environ["EVENT_NAME"]
+          repo = os.environ["REPO"]
+          forzar_pypi = os.environ.get("FORZAR_PYPI", "").lower() == "true"
+
+          if ref.startswith("refs/tags/v") and ref_name != tag:
               raise SystemExit(
-                  f"El tag ({actual}) no coincide con sanigit.VERSION ({esperado})."
+                  f"El tag ({ref_name}) no coincide con sanigit.VERSION ({tag})."
               )
-          print(f"Versión verificada: {actual}")
+
+          def api_ok(endpoint: str) -> bool:
+              res = subprocess.run(
+                  ["gh", "api", endpoint],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                  check=False,
+              )
+              return res.returncode == 0
+
+          release_existe = api_ok(f"repos/{repo}/releases/tags/{tag}")
+          tag_existe = api_ok(f"repos/{repo}/git/ref/tags/{tag}")
+
+          if not release_existe and (not tag_existe or ref.startswith("refs/tags/v")):
+              modo = "nuevo_release"
+              crear_tag = "false" if tag_existe else "true"
+              publicar_pypi = "true"
+              print(f"Nueva versión detectada ({tag}): se construirá y publicará Release + PyPI.")
+          elif event == "workflow_dispatch" and forzar_pypi and release_existe:
+              modo = "reusar_release_para_pypi"
+              crear_tag = "false"
+              publicar_pypi = "true"
+              print(f"Release {tag} ya existe en GitHub: se descargarán sus artefactos verificados para PyPI.")
+          else:
+              modo = "omitir"
+              crear_tag = "false"
+              publicar_pypi = "false"
+              print(f"La versión {tag} ya está publicada en GitHub; se omite nuevo release.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"modo={modo}\n")
+              out.write(f"crear_tag={crear_tag}\n")
+              out.write(f"publicar_pypi={publicar_pypi}\n")
+          PY
+
+      - name: Descargar y verificar artefactos de Release existente para PyPI
+        if: steps.meta.outputs.modo == 'reusar_release_para_pypi'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p dist-pypi
+          gh release download "${TAG_NAME}" -p "*.whl" -p "*.tar.gz" -p "SHA256SUMS.txt" -D dist-pypi
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          carpeta = Path("dist-pypi")
+          sumas = {}
+          for linea in (carpeta / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+              if "  " in linea:
+                  digest, nombre = linea.strip().split("  ", 1)
+                  sumas[nombre] = digest
+          paquetes = list(carpeta.glob("*.whl")) + list(carpeta.glob("*.tar.gz"))
+          if len(paquetes) != 2:
+              raise SystemExit(f"Se esperaban .whl y .tar.gz en el release, encontrados: {paquetes}")
+          for pkg in paquetes:
+              esperado = sumas.get(pkg.name)
+              actual = hashlib.sha256(pkg.read_bytes()).hexdigest()
+              if not esperado or actual != esperado:
+                  raise SystemExit(f"Checksum inválido para {pkg.name}: {actual} != {esperado}")
+              print(f"Verificado SHA-256: {pkg.name}")
+          (carpeta / "SHA256SUMS.txt").unlink()
           PY
 
       - name: Construir wheel y sdist
+        if: steps.meta.outputs.modo == 'nuevo_release'
+        env:
+          TAG_NAME: ${{ steps.meta.outputs.tag }}
         run: |
           python -m pip install --upgrade pip build
-          python -m build
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+
+          tag = os.environ["TAG_NAME"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          readme = Path("README.md")
+          original = readme.read_bytes()
+          try:
+              texto = original.decode("utf-8").replace(
+                  "](docs/",
+                  f"](https://raw.githubusercontent.com/{repo}/{tag}/docs/",
+              )
+              readme.write_text(texto, encoding="utf-8", newline="\n")
+              subprocess.run([sys.executable, "-m", "build"], check=True)
+          finally:
+              readme.write_bytes(original)
+
+          pypi_dir = Path("dist-pypi")
+          pypi_dir.mkdir(exist_ok=True)
+          for pkg in list(Path("dist").glob("*.whl")) + list(Path("dist").glob("*.tar.gz")):
+              shutil.copy2(pkg, pypi_dir / pkg.name)
+          PY
 
       - name: Probar instalación del wheel en entorno limpio
+        if: steps.meta.outputs.modo == 'nuevo_release'
         run: |
           python -m venv /tmp/smoke-venv
           /tmp/smoke-venv/bin/pip install dist/*.whl
@@ -107,6 +261,7 @@ jobs:
           /tmp/smoke-venv/bin/sanigit . --solo-actual
 
       - name: Preparar assets y SHA256SUMS.txt
+        if: steps.meta.outputs.modo == 'nuevo_release'
         run: |
           cp sanigit.py dist/sanigit.py
           python - <<'PY'
@@ -124,6 +279,7 @@ jobs:
           PY
 
       - name: Generar atestación SLSA Build Provenance
+        if: steps.meta.outputs.modo == 'nuevo_release'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4
         with:
           subject-path: |
@@ -132,12 +288,62 @@ jobs:
             dist/*.tar.gz
             dist/SHA256SUMS.txt
 
+      - name: Crear tag inmutable de versión en main
+        if: steps.meta.outputs.modo == 'nuevo_release' && steps.meta.outputs.crear_tag == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG_NAME: ${{ steps.meta.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          gh api -X POST "repos/${REPO}/git/refs" \
+            -f ref="refs/tags/${TAG_NAME}" \
+            -f sha="${TARGET_SHA}" >/dev/null
+          echo "Tag ${TAG_NAME} creado en ${TARGET_SHA}."
+
       - name: Publicar GitHub Release
+        if: steps.meta.outputs.modo == 'nuevo_release'
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3  # v3.1.0
         with:
+          tag_name: ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             dist/sanigit.py
             dist/*.whl
             dist/*.tar.gz
             dist/SHA256SUMS.txt
+
+      - name: Subir distribuciones verificadas para PyPI
+        if: steps.meta.outputs.publicar_pypi == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: pypi-distributions
+          path: |
+            dist-pypi/*.whl
+            dist-pypi/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-pypi:
+    name: Publicar paquete en PyPI
+    needs: release
+    if: needs.release.outputs.publicar_pypi == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/sanigit
+    permissions:
+      id-token: write
+    steps:
+      - name: Descargar distribuciones verificadas
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: pypi-distributions
+          path: dist/
+
+      - name: Publicar en PyPI con Trusted Publishing (OIDC + PEP 740)
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          attestations: true
