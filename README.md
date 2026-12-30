@@ -6,14 +6,14 @@
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](https://github.com/danielherrodri/sanigit/blob/main/pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-10B981)](https://github.com/danielherrodri/sanigit/blob/main/sanigit.py)
 [![100% Offline](https://img.shields.io/badge/runtime-100%25%20offline-0EA5E9)](#por-qué-sanigit)
-[![Version v1.0.4](https://img.shields.io/badge/release-v1.0.4-F59E0B)](https://github.com/danielherrodri/sanigit/releases/tag/v1.0.4)
+[![Version v1.1.0](https://img.shields.io/badge/release-v1.1.0-F59E0B)](https://github.com/danielherrodri/sanigit/releases/tag/v1.1.0)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6366F1)](https://github.com/danielherrodri/sanigit/blob/main/LICENSE)
 
 ---
 
-## Versión 1.1.0 en preparación
+## Novedades de la versión 1.1.0
 
-Los ejemplos de descarga siguen fijados a 1.0.4. Para probar esta rama usa `python sanigit.py` desde una copia de confianza. El módulo sigue siendo un archivo MIT independiente con Python 3.8+ y Git.
+El módulo sigue siendo un archivo MIT independiente compatible con Python 3.8+ y Git.
 
 El análisis distingue referencias públicas del frontend, literales sensibles de administración, IA o BaaS, roles declarados en JWT de Supabase y políticas SQL permisivas. Las variables de Vite, Next, React, Expo, Nuxt y otros entornos públicos se revisan sin ejecutar la aplicación. El rol del JWT se lee sin validar su firma. Las políticas se evalúan como indicios estáticos. Un aviso de falta de cobertura requiere revisar las migraciones o el panel. También se reconocen credenciales de agentes y MCP, webhooks de Stripe y Mercado Pago de producción o prueba.
 
@@ -58,6 +58,23 @@ rótalo (cámbialo en el proveedor) aunque ya lo hayas quitado de tus archivos l
 
 ---
 
+## Sanigit vs. Gitleaks
+
+![Gráfica comparativa: Sanigit vs. Gitleaks](docs/sanigit-vs-gitleaks.svg)
+
+| Dimensión | Sanigit v1.1 | Gitleaks v8 |
+| --- | --- | --- |
+| **Exposición del secreto por defecto** | **Zero-Leak por defecto:** jamás muestra ni guarda el valor (`HMAC-SHA256` efímero o `--sin-huella`). | Imprime y exporta el valor en claro salvo que indiques `--redact`. |
+| **Alcance Git en una corrida** | Unifica **disco + `HEAD` + historial completo** y revisa salidas de build ignoradas (`dist/`, `.next/`, `.astro/`, `build/`, `src-tauri/target/release`). | Separa `gitleaks git` (parches `git log -p`) y `gitleaks dir`. |
+| **Semántica de apps modernas** | Distingue rol de JWT de Supabase (`anon` vs `service_role`), contexto Firebase/Maps, variables públicas (`VITE_`, `NEXT_PUBLIC_`, etc.), políticas SQL **RLS**, configs de agentes IA/MCP y tokens de Mercado Pago. | Detección generalista basada principalmente en regex y entropía. |
+| **Archivos sensibles y comprimidos** | 18 reglas de ruta (`.env`, `.sqlite`, perfiles de navegador, `.p12`, descarte de Keynote `.key`) + `public-sourcemap`; inspecciona **ZIP/TAR en memoria por defecto** y falla si un archivo supera `--max-mb`. | Enfocado en contenido; la inspección de comprimidos (`--max-archive-depth`) viene desactivada por defecto (`0`). |
+| **Distribución y aislamiento** | 1 archivo Python 3.8+ (`stdlib` + `git`), sin PyPI ni compilación, postura *fail-closed*, API Python en proceso y subprocesos Git endurecidos. | Binario Go portátil (sin dependencias en runtime), con Docker, Homebrew y GitHub Action oficial. |
+| **Catálogo, velocidad XL y formatos empresariales** | ~45 reglas focalizadas (base + contextuales), Python en un solo hilo y salida JSON / CSV / Harden v1. | **~160+ proveedores**, binario Go concurrente mucho más rápido en monorepos enormes, `.gitleaks.toml` declarativo, **SARIF** y JUnit. |
+
+> **Cuándo elegir cada uno:** usa **Sanigit** si priorizas privacidad Zero-Leak por defecto, auditorías de apps SaaS/web/IA modernas (incluyendo RLS y builds compilados), cero dependencias y postura estricta *fail-closed*. Usa **Gitleaks** (o combínalos en CI) si necesitas el catálogo más amplio de proveedores, velocidad máxima en monorepos muy grandes, reglas `.toml` personalizadas o integración nativa SARIF.
+
+---
+
 ## Instalación y ejecución rápida
 
 Requisitos: **Python 3.8+** y **`git`** en el `PATH` (Linux, macOS o Windows).
@@ -65,17 +82,17 @@ Requisitos: **Python 3.8+** y **`git`** en el `PATH` (Linux, macOS o Windows).
 ### 1. Ejecución efímera sin instalar (`uvx`)
 
 ```bash
-uvx --from git+https://github.com/danielherrodri/sanigit@v1.0.4 sanigit .
+uvx --from git+https://github.com/danielherrodri/sanigit@v1.1.0 sanigit .
 ```
 
 ### 2. Instalación aislada como CLI global (`pipx` / `pip`)
 
 ```bash
 # Recomendado: entorno aislado con pipx
-pipx install git+https://github.com/danielherrodri/sanigit@v1.0.4
+pipx install git+https://github.com/danielherrodri/sanigit@v1.1.0
 
 # Alternativa con pip en un entorno virtual
-python3 -m pip install git+https://github.com/danielherrodri/sanigit@v1.0.4
+python3 -m pip install git+https://github.com/danielherrodri/sanigit@v1.1.0
 
 sanigit .
 ```
@@ -85,8 +102,8 @@ sanigit .
 **Linux / macOS:**
 
 ```bash
-curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.4/sanigit.py
-curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.4/SHA256SUMS.txt
+curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.1.0/sanigit.py
+curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.1.0/SHA256SUMS.txt
 grep "  sanigit.py$" SHA256SUMS.txt | sha256sum -c -
 python3 sanigit.py .
 ```
@@ -94,7 +111,7 @@ python3 sanigit.py .
 **Windows (PowerShell):**
 
 ```powershell
-$base = "https://github.com/danielherrodri/sanigit/releases/download/v1.0.4"
+$base = "https://github.com/danielherrodri/sanigit/releases/download/v1.1.0"
 irm "$base/sanigit.py" -OutFile sanigit.py
 irm "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
 
@@ -105,7 +122,7 @@ if ($actual -ne $esperado) { throw "Checksum SHA-256 inválido para sanigit.py" 
 python .\sanigit.py .
 ```
 
-> **Nota (repositorios públicos vs privados):** los comandos anteriores consumen directamente los assets públicos del Release. Si alojas un mirror o fork privado, descarga y verifica los mismos artefactos autenticándote con GitHub CLI (`gh release download v1.0.4 -R org/sanigit -p "sanigit.py" -p "SHA256SUMS.txt"`) o enviando `Authorization: Bearer $GH_TOKEN`.
+> **Nota (repositorios públicos vs privados):** los comandos anteriores consumen directamente los assets públicos del Release. Si alojas un mirror o fork privado, descarga y verifica los mismos artefactos autenticándote con GitHub CLI (`gh release download v1.1.0 -R org/sanigit -p "sanigit.py" -p "SHA256SUMS.txt"`) o enviando `Authorization: Bearer $GH_TOKEN`.
 
 ---
 
@@ -128,6 +145,9 @@ Las reglas marcadas con **Binario** también inspeccionan archivos binarios/comp
 | **CRÍTICA** | `google-api-key` | `google_api_key` | Llaves de API de Google (`AIzaSy...`) | Sí |
 | **CRÍTICA** | `google-oauth-secret` | `google_oauth_secret` | Secretos de cliente OAuth de Google (`GOCSPX-...`) | Sí |
 | **CRÍTICA** | `stripe-secret-key` | `stripe_key` | Llaves productivas de Stripe (`sk_live_...`, `rk_live_...`) | Sí |
+| **CRÍTICA** | `stripe-webhook` | `stripe_webhook` | Secretos de firma de webhook de Stripe (`whsec_...`) | Sí |
+| **CRÍTICA** | `mercadopago-access-token` | `mercadopago_access_token` | Tokens productivos de Mercado Pago (`APP_USR-...`) | Sí |
+| **CRÍTICA** | `supabase-secret`, `supabase-service` | `supabase_service_role` | Llaves secretas `sb_secret_...` y JWTs de Supabase con rol `service_role` | Sí |
 | **CRÍTICA** | `supabase-access-token` | `supabase_key` | Tokens de acceso de Supabase (`sbp_...`) | Sí |
 | **CRÍTICA** | `polar-token` | `polar_token` | Tokens de Polar (`polar_oat_`, `polar_pat_`, `polar_sk_`) | Sí |
 | **CRÍTICA** | `slack-token` | `slack_token` | Tokens de Slack (`xox[abeoprs]-...`) | Sí |
@@ -142,13 +162,24 @@ Las reglas marcadas con **Binario** también inspeccionan archivos binarios/comp
 | **CRÍTICA** | `azure-storage-key` | `azure_storage_key` | Llaves de cuenta de Azure Storage en `AccountKey=` o `SharedAccessKey=` (base64 de ~88 caracteres; entropía ≥ 3.5) | No |
 | **CRÍTICA** | `connection-password` | `database_credential` | Contraseñas en URIs (`postgres`/`postgresql`, `mysql`, `mariadb`, `mssql`, `sqlserver`, `oracle`, `cockroachdb`, `clickhouse` + drivers `+asyncpg`/etc., `mongodb`/`+srv`, `redis`/`rediss`, `amqp`/`amqps`, Artifactory) | No |
 | **CRÍTICA** | `frontend-bundle-secret` | `frontend_bundle_secret` | Asignación con valor literal secreto en variables públicas de frontend (`VITE_`, `NEXT_PUBLIC_`, `EXPO_PUBLIC_`, `NUXT_PUBLIC_`, `PUBLIC_`) | No |
+| **CRÍTICA** | `browser-baas` | `baas_privileged` | Credenciales privilegiadas (`supabase_service_role`, `firebase_private_key`, `stripe_secret_key`, `database_url`, `private_key`) en código cliente | No |
+| **CRÍTICA** | `browser-ai-literal` | `ai_key_browser` | Llaves literales de IA (`AIza...`, `sk-...`, `gsk_...`) en código web con contexto de IA | No |
+| **CRÍTICA / ALTA / MEDIA** | `rls-service-policy-open`, `rls-public-read`, `rls-public-write` | `rls_service_policy_open`, `rls_public_read`, `rls_public_write` | Políticas SQL `CREATE POLICY` permisivas (`USING (true)` / `WITH CHECK (true)`) abiertas a `public`/`anon` o sin restricción de rol | No |
 | **ALTA** | `aws-access-key-id` | `aws_access_key` | IDs de acceso AWS `AKIA...` / `ASIA...` (ignora llaves dummy `...EXAMPLE`) | Sí |
 | **ALTA** | `frontend-bundle-secret-ref` | `frontend_bundle_secret` | Referencias `import.meta.env.*` / `process.env.*` a variables públicas con nombre de secreto | No |
+| **ALTA** | `browser-admin-ref`, `browser-admin-literal` | `admin_password_browser` | Referencias públicas o literales de acceso administrativo en código de navegador | No |
+| **ALTA** | `browser-ai` | `ai_key_browser` | Flag `dangerouslyAllowBrowser` o variables públicas de frontend con llaves de IA | No |
+| **ALTA** | `agent-literal` | `agent_credential` | Credenciales literales en archivos de configuración de agentes IA o MCP | No |
+| **ALTA** | `database-header` | `database` | Cabeceras binarias de bases de datos SQLite 3 y Microsoft Access (Jet/ACE) | Sí |
 | **ALTA** | `slack-webhook` | `slack_token` | Webhooks entrantes `https://hooks.slack.com/services/...` | Sí |
 | **ALTA** | `jwt` | `jwt` | Tokens JWT firmados de 3 segmentos (`eyJ...`) | Sí |
 | **ALTA** | `twilio-api-key` | `twilio_key` | Llaves de API de Twilio (`SK` + 32 hexadecimales, con límites y entropía ≥ 3.0) | Sí |
 | **ALTA** | `mailgun-api-key` | `mailgun_key` | Llaves de API de Mailgun (`key-` + 32 hexadecimales, con límites y entropía ≥ 3.0) | Sí |
+| **MEDIA** | `google-maps-api-key` | `google_maps_api_key` | Llaves `AIzaSy...` reclasificadas en contexto de Google Maps para navegador | No |
 | **MEDIA** | `assignment-env` / `assignment-config` / `assignment-quoted` | `generic_secret_assignment` | Asignaciones de `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN`, `API_KEY`, `CRYPTO_KEY`, `PRIVATE_KEY`, `ACCESS_KEY` con alta entropía o passphrases (`len ≥ 24`, `entropía ≥ 3.8`) | No |
+| **BAJA** | `mercadopago-test-token` | `mercadopago_access_token` | Tokens de prueba de Mercado Pago (`TEST-...`) | Sí |
+| **BAJA** | `supabase-anon` | `supabase_anon_key` | JWTs de Supabase con rol público `anon` (requiere revisar políticas RLS) | Sí |
+| **BAJA** | `firebase-web-api-key` | `firebase_web_api_key` | Llaves `AIzaSy...` reclasificadas en configuración pública de Firebase Web | No |
 
 ### B. Reglas de ruta y archivos sensibles (`detector: "ruta"`)
 
@@ -156,15 +187,16 @@ Se evalúan incluso cuando un archivo supera `--max-mb`, evitando que volcados o
 
 | Gravedad | Reglas (`id`) | Categoría | Archivos y directorios detectados |
 | :---: | --- | --- | --- |
-| **CRÍTICA** | `env-file`, `env-variant` | `env_file` | `.env` y variantes `.env.*` (excluye `.env.example` y `.env.sample`) |
+| **CRÍTICA** | `env-file`, `env-variant` | `env_file` | `.env` y variantes `.env.*` (excluye `.example`, `.sample`, `.template`, `.tpl`, `.dist` y `.defaults`; se rebaja a `MEDIA` si el archivo no contiene secretos `ALTA` o `CRÍTICA`) |
 | **CRÍTICA** | `key-suffix`, `ssh-identity` | `key_material` | `.key`, `.pem`, `.p12`, `.pfx`, `.jks`, `.keystore`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa` |
 | **CRÍTICA** | `ai-scoped-mcp-or-auth` | `ai_agent_config` | `mcp.json`, `auth.json`, `.credentials.json` dentro de `.cursor/`, `.claude/`, `.opencode/`, `.hermes/`, `.codex/`, `.continue/` |
 | **CRÍTICA** | `browser-store`, `browser-store-scoped` | `browser_profile` | `Login Data`, `Login Data For Account`; y `Cookies`, `Web Data`, `History`, `Local State` (+ `-wal`/`-journal`/`-shm`) dentro de directorios de navegador o automatización (`Chrome`, `Edge`, `Brave`, `Playwright`, `Puppeteer`, `Selenium`, `User Data`) |
 | **ALTA** | `env-suffix` | `env_file` | Archivos con sufijo `*.env` |
 | **ALTA** | `credential-name` | `credential_file` | Archivos de datos/configuración que contengan `vault`, `master.key`, `service-account`, `service_account` o `credentials` |
-| **ALTA** | `ai-mcp-file` | `ai_agent_config` | `.mcp.json`, `claude_desktop_config.json`, `.claude.json`, `settings.local.json` |
+| **ALTA** | `ai-mcp-file`, `agent-local` | `ai_agent_config` | `.mcp.json`, `claude_desktop_config.json`, `.claude.json`, `settings.local.json`, `.aider.conf.yml`, `.aider.chat.history.md` |
 | **ALTA** | `browser-profile-dir`, `browser-default-dir` | `browser_profile` | Directorios `chrome_debug_profile`, `chrome*profile*`, `User Data` y perfiles `Default` de navegador |
 | **ALTA** | `database-file` | `database` | `.sqlite`, `.sqlite3`, `.db`, `.dump`, `.bak`, `.mdb`, `.accdb` |
+| **MEDIA** | `public-sourcemap` | `public_sourcemap` | Mapas de fuentes `*.map` en directorios de salida web (`dist`, `build`, `out`, `.astro`, `.next`, `.output`, `public`, `www`, `wwwroot`) o `src-tauri/target/release/` |
 | **MEDIA** | `extract-csv` | `database` | Archivos `.csv` ubicados en carpetas de respaldo/extracción (`backup`, `dumps`, `exports`, `extracciones`, `volcados`) |
 | **MEDIA** | `archive` | `archive` | `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, `.txz`, `.zip`, `.7z` |
 | **BAJA** | `python-cache-dir`, `python-bytecode` | `noise` | `__pycache__/` y `*.pyc` versionados o presentes en el árbol auditado |
@@ -198,7 +230,7 @@ if command -v sanigit >/dev/null 2>&1; then
 elif [ -f "./sanigit.py" ]; then
   exec python3 ./sanigit.py . --staged --umbral high
 else
-  echo "sanigit no está instalado. Instálalo con: pipx install git+https://github.com/danielherrodri/sanigit@v1.0.4" >&2
+  echo "sanigit no está instalado. Instálalo con: pipx install git+https://github.com/danielherrodri/sanigit@v1.1.0" >&2
   exit 1
 fi
 ```
@@ -233,10 +265,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Descargar y verificar Sanigit v1.0.4
+      - name: Descargar y verificar Sanigit v1.1.0
         run: |
-          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.4/sanigit.py
-          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.0.4/SHA256SUMS.txt
+          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.1.0/sanigit.py
+          curl -fsSLO https://github.com/danielherrodri/sanigit/releases/download/v1.1.0/SHA256SUMS.txt
           grep "  sanigit.py$" SHA256SUMS.txt | sha256sum -c -
 
       - name: Ejecutar auditoría (bloquea en gravedad ALTA o CRÍTICA)
@@ -253,7 +285,9 @@ jobs:
 sanigit [-h] [--solo-actual] [--staged] [--umbral {low,medium,high,critical}]
         [--json JSON] [--csv CSV] [--max-mb MAX_MB] [--excluir PATRON]
         [--fallar-si-omitidos] [--permitir-omitidos] [--sin-huella]
-        [--baseline ARCHIVO.json] [--escribir-baseline ARCHIVO.json] [--version]
+        [--baseline ARCHIVO.json] [--escribir-baseline ARCHIVO.json]
+        [--instalar-hooks {pre-commit,pre-push,ambos}]
+        [--fixtures-verificados FIXTURES_VERIFICADOS] [--version]
         objetivo
 ```
 
@@ -272,7 +306,9 @@ sanigit [-h] [--solo-actual] [--staged] [--umbral {low,medium,high,critical}]
 | `--sin-huella` | `False` | Omite la huella (`HMAC-SHA256` con clave por ejecución) de cada secreto en la salida (más privacidad; impide correlacionar el mismo secreto en varias ubicaciones). |
 | `--baseline ARCHIVO.json` | — | Omite los hallazgos ya registrados en ese baseline (creado con `--escribir-baseline`). Solo los hallazgos **nuevos** aparecen en el informe y cuentan para el código de salida. Si el archivo no existe o no es un baseline válido, sale con código `2`. El resumen indica cuántos se ignoraron (`ignorados_baseline` en el JSON). |
 | `--escribir-baseline ARCHIVO.json` | — | Crea un archivo nuevo de baseline con los hallazgos reportados (tras `--umbral` y `--excluir`); si el destino ya existe, termina con código `3` sin sobrescribirlo. Cada entrada lleva un `id` estable: HMAC-SHA256 truncado con una sal aleatoria guardada en el propio archivo, sobre el valor del secreto + archivo + regla. El archivo **nunca contiene el valor de un secreto**. Puede combinarse con `--baseline` hacia una ruta nueva (reutiliza su sal). |
-| `--version` | — | Muestra la versión (`sanigit 1.0.4`) y termina con código `0`. |
+| `--instalar-hooks {pre-commit,pre-push,ambos}` | — | Instala hooks en `.git/hooks/` de la raíz local sin sobrescribir hooks existentes ni ejecutar una auditoría (incompatible con flags de escaneo). |
+| `--fixtures-verificados ARCHIVO.json` | — | Manifiesto JSON externo (`{ruta: sha256}`) para eximir el contenido de fixtures sintéticos bajo `tests/fixtures/security_synthetic/` o `tests/fixtures/saas_security_synthetic/`. |
+| `--version` | — | Muestra la versión (`sanigit 1.1.0`) y termina con código `0`. |
 | `-h`, `--help` | — | Muestra la ayuda del CLI y termina con código `0`. |
 
 ### Supresión en línea (`sanigit:ignore`) y baseline
@@ -302,7 +338,7 @@ $ sanigit . --umbral high --json - | jq '{herramienta, resumen, primer_hallazgo:
 
 ```json
 {
-  "herramienta": "sanigit 1.0.4",
+  "herramienta": "sanigit 1.1.0",
   "resumen": {
     "critical": 2,
     "high": 0,
@@ -355,13 +391,9 @@ python3 -B sanigit.py . --solo-actual
 
 ### Publicar una nueva versión
 
-1. Actualiza la única fuente de verdad: la constante `VERSION` en `sanigit.py` (`pyproject.toml` la lee de ahí vía `dynamic = ["version"]`, `attr = "sanigit.VERSION"`).
-2. Confirma los cambios en `main`, crea un tag anotado `v<VERSION>` coincidente y empújalo:
-   ```bash
-   git tag -a v1.0.4 -m "Release v1.0.4"
-   git push origin main --follow-tags
-   ```
-3. El workflow **CI y Release** (`.github/workflows/release.yml`) ejecutará la matriz de tests en Ubuntu (Python 3.8, 3.11, 3.13), Windows (3.11, 3.13) y macOS (3.11, 3.13), validará que el tag coincida exactamente con `sanigit.VERSION`, probará el `.whl` en un entorno limpio y publicará el GitHub Release con `sanigit.py`, `.whl`, `.tar.gz` y `SHA256SUMS.txt`.
+1. En la rama `dev`, actualiza la única fuente de verdad: la constante `VERSION` en `sanigit.py` (`pyproject.toml` la lee automáticamente vía `dynamic = ["version"]`, `attr = "sanigit.VERSION"`) y, si modificaste `sanigit.py`, regenera `SHA256SUMS.txt` (`sha256sum sanigit.py > SHA256SUMS.txt`).
+2. Abre y fusiona el Pull Request `dev` → `main`.
+3. Al mezclarse en `main`, el workflow **CI y Release** (`.github/workflows/release.yml`) ejecuta la matriz de tests en Ubuntu, Windows y macOS, resincroniza automáticamente la rama `dev` con `main` y, cuando `v<VERSION>` es nueva, construye `.whl` y `.tar.gz`, valida el wheel en un entorno limpio, firma las atestaciones **SLSA Build Provenance**, crea el tag `v<VERSION>`, publica el **GitHub Release** (`sanigit.py`, `.whl`, `.tar.gz` y `SHA256SUMS.txt`) y publica el paquete en **PyPI** mediante *Trusted Publishing* (OIDC + PEP 740). *(Si un merge en `main` no incrementa `VERSION`, el workflow pasa los tests y omite el release sin error).*
 
 ---
 

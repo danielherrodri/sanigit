@@ -4,8 +4,8 @@
 
 | Versión | Soporte de seguridad |
 | :---: | --- |
-| `1.0.x` | Soportada activamente |
-| `< 1.0.0` | Sin soporte |
+| `1.1.x` | Soportada activamente |
+| `< 1.1.0` | Sin soporte |
 
 ## Reporte privado de vulnerabilidades
 
