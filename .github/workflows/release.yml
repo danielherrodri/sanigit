@@ -41,8 +41,6 @@ jobs:
           - os: windows-latest
             python-version: "3.13"
           - os: macos-latest
-            python-version: "3.11"
-          - os: macos-latest
             python-version: "3.13"
 
     steps:
@@ -71,34 +69,45 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        env:
+          GIT_DEFAULT_HASH: sha256
+        with:
+          fetch-depth: 0
+
       - name: Recrear o avanzar dev por fast-forward a main
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
           MAIN_SHA: ${{ github.sha }}
         run: |
           set -eu
-          if ! dev_sha=$(gh api "repos/${REPO}/git/ref/heads/dev" --jq '.object.sha' 2>/dev/null); then
-            echo "La rama dev no existe tras el merge; recreándola en ${MAIN_SHA}..."
-            gh api -X POST "repos/${REPO}/git/refs" \
-              -f ref="refs/heads/dev" \
-              -f sha="${MAIN_SHA}" >/dev/null
-            echo "Rama dev recreada en ${MAIN_SHA}."
-            exit 0
+          ls_out=$(git ls-remote --heads origin refs/heads/dev)
+          dev_sha=$(printf '%s\n' "${ls_out}" | awk 'NR==1 {print $1}')
+          if [ -n "${dev_sha}" ]; then
+            if [ "${dev_sha}" = "${MAIN_SHA}" ]; then
+              echo "dev ya apunta a ${MAIN_SHA}."
+              exit 0
+            fi
+            git fetch origin "+refs/heads/dev:refs/remotes/origin/dev"
+            if ! git merge-base --is-ancestor "${dev_sha}" "${MAIN_SHA}"; then
+              echo "Aviso: dev (${dev_sha}) tiene commits propios; no se sobrescribe."
+              exit 0
+            fi
           fi
-          if [ "${dev_sha}" = "${MAIN_SHA}" ]; then
-            echo "dev ya apunta a ${MAIN_SHA}."
-            exit 0
+          set +e
+          push_out=$(git push origin "${MAIN_SHA}:refs/heads/dev" 2>&1)
+          push_rc=$?
+          set -e
+          if [ "${push_rc}" -ne 0 ]; then
+            printf '%s\n' "${push_out}" >&2
+            if printf '%s\n' "${push_out}" | grep -Eq 'GH013|Repository rule violations'; then
+              echo "::warning::No se pudo sincronizar dev automáticamente con GITHUB_TOKEN porque el ruleset 'Protect main branch' incluye refs/heads/dev sin bypass para GitHub Actions."
+              exit 0
+            fi
+            exit "${push_rc}"
           fi
-          estado=$(gh api "repos/${REPO}/compare/${dev_sha}...${MAIN_SHA}" --jq '.status')
-          if [ "${estado}" = "ahead" ]; then
-            gh api -X PATCH "repos/${REPO}/git/refs/heads/dev" \
-              -f sha="${MAIN_SHA}" \
-              -F force=false >/dev/null
-            echo "Rama dev avanzada por fast-forward a ${MAIN_SHA}."
-          else
-            echo "Aviso: dev (${dev_sha}) tiene commits propios (estado: ${estado}); no se sobrescribe."
-          fi
+          printf '%s\n' "${push_out}"
+          echo "Rama dev sincronizada por fast-forward en ${MAIN_SHA}."
 
   release:
     name: Construir y publicar Release
@@ -234,6 +243,9 @@ jobs:
 
           tag = os.environ["TAG_NAME"]
           repo = os.environ["GITHUB_REPOSITORY"]
+          outdir = Path("/tmp/sanigit-build-dist")
+          shutil.rmtree(outdir, ignore_errors=True)
+          outdir.mkdir(parents=True, exist_ok=True)
           readme = Path("README.md")
           original = readme.read_bytes()
           try:
@@ -242,33 +254,45 @@ jobs:
                   f"](https://raw.githubusercontent.com/{repo}/{tag}/docs/",
               )
               readme.write_text(texto, encoding="utf-8", newline="\n")
-              subprocess.run([sys.executable, "-m", "build"], check=True)
+              subprocess.run(
+                  [sys.executable, "-m", "build", "--outdir", str(outdir)],
+                  check=True,
+              )
           finally:
               readme.write_bytes(original)
-
-          pypi_dir = Path("dist-pypi")
-          pypi_dir.mkdir(exist_ok=True)
-          for pkg in list(Path("dist").glob("*.whl")) + list(Path("dist").glob("*.tar.gz")):
-              shutil.copy2(pkg, pypi_dir / pkg.name)
+              shutil.rmtree("build", ignore_errors=True)
+              shutil.rmtree("sanigit.egg-info", ignore_errors=True)
           PY
 
       - name: Probar instalación del wheel en entorno limpio
         if: steps.meta.outputs.modo == 'nuevo_release'
         run: |
           python -m venv /tmp/smoke-venv
-          /tmp/smoke-venv/bin/pip install dist/*.whl
+          /tmp/smoke-venv/bin/pip install /tmp/sanigit-build-dist/*.whl
           /tmp/smoke-venv/bin/sanigit --version
           /tmp/smoke-venv/bin/sanigit . --solo-actual
 
       - name: Preparar assets y SHA256SUMS.txt
         if: steps.meta.outputs.modo == 'nuevo_release'
         run: |
-          cp sanigit.py dist/sanigit.py
           python - <<'PY'
           import hashlib
           from pathlib import Path
+          import shutil
 
+          outdir = Path("/tmp/sanigit-build-dist")
           dist = Path("dist")
+          pypi_dir = Path("dist-pypi")
+          shutil.rmtree(dist, ignore_errors=True)
+          shutil.rmtree(pypi_dir, ignore_errors=True)
+          dist.mkdir(parents=True, exist_ok=True)
+          pypi_dir.mkdir(parents=True, exist_ok=True)
+
+          for pkg in list(outdir.glob("*.whl")) + list(outdir.glob("*.tar.gz")):
+              shutil.copy2(pkg, dist / pkg.name)
+              shutil.copy2(pkg, pypi_dir / pkg.name)
+          shutil.copy2("sanigit.py", dist / "sanigit.py")
+
           archivos = sorted(p for p in dist.iterdir() if p.is_file() and p.name != "SHA256SUMS.txt")
           lineas = []
           for archivo in archivos:
@@ -291,14 +315,13 @@ jobs:
       - name: Crear tag inmutable de versión en main
         if: steps.meta.outputs.modo == 'nuevo_release' && steps.meta.outputs.crear_tag == 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
           TAG_NAME: ${{ steps.meta.outputs.tag }}
           TARGET_SHA: ${{ github.sha }}
         run: |
-          gh api -X POST "repos/${REPO}/git/refs" \
-            -f ref="refs/tags/${TAG_NAME}" \
-            -f sha="${TARGET_SHA}" >/dev/null
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              tag -a "${TAG_NAME}" "${TARGET_SHA}" -m "Release ${TAG_NAME}"
+          git push origin "refs/tags/${TAG_NAME}"
           echo "Tag ${TAG_NAME} creado en ${TARGET_SHA}."
 
       - name: Publicar GitHub Release
