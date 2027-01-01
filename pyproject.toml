@@ -5,13 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sanigit"
 dynamic = ["version"]
-description = "Auditoría local de repositorios Git en busca de secretos y archivos sensibles sin dependencias externas."
+description = "Offline, zero-dependency Git secret scanner in one Python file: working tree, HEAD and full history, never prints the secret."
 readme = "README.md"
 requires-python = ">=3.8"
 dependencies = []
 authors = [{ name = "Daniel Rodriguez Herrera" }]
 license = { text = "MIT" }
-keywords = ["git", "security", "secrets", "scanner", "cli", "audit"]
+keywords = ["git", "security", "secrets", "secret-scanning", "scanner", "cli", "audit", "pre-commit", "offline"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
